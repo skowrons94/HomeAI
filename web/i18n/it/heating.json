@@ -63,5 +63,22 @@
   "Each tariff needs a start date and a price": "Ogni tariffa richiede una data di inizio e un prezzo",
   "Price 0–10 €/Smc, fixed fee 0–500 €/month, PCS 8–13 kWh/Smc": "Prezzo 0–10 €/Smc, quota fissa 0–500 €/mese, PCS 8–13 kWh/Smc",
   "Two tariffs start on {day}": "Due tariffe iniziano il {day}",
-  "Starts on": "Dal"
+  "Starts on": "Dal",
+  "Couldn't read the weekly program ({err}).": "Impossibile leggere la programmazione settimanale ({err}).",
+  "Lower": "Abbassa",
+  "Raise": "Alza",
+  "Comfort": "Comfort",
+  "Economy": "Economy",
+  "economy all day": "economy tutto il giorno",
+  "Time program, changed at the thermostat: {n} °C now": "Programma orario, modificato dal termostato: ora {n} °C",
+  "Time program: comfort now": "Programma orario: ora comfort",
+  "Time program: economy now": "Programma orario: ora economy",
+  "Manual: the program is not running": "Manuale: il programma non è attivo",
+  "Heating off": "Riscaldamento spento",
+  "Program": "Programma",
+  "Manual": "Manuale",
+  "Off": "Spento",
+  "Weekly program": "Programmazione settimanale",
+  "The times of the program are changed in the Ariston NET app; here you set the two temperatures it uses.": "Gli orari del programma si cambiano nell'app Ariston NET; qui imposti le due temperature che usa.",
+  "Temperature must be between {min} and {max} °C": "La temperatura deve essere tra {min} e {max} °C"
 }

@@ -186,6 +186,19 @@ class HomeKit:
 # -- generic accessories ------------------------------------------------------------
 
 
+def call_entity(driver, hub, entity_id: str, action: str, **params) -> None:
+    """Run an entity action from a HAP setter callback (event-loop thread).
+
+    ``driver.async_add_job(fn, *args)`` takes no keyword arguments, so pass it a coroutine
+    object, and log failures here (a bare task would swallow them)."""
+    async def run():
+        try:
+            await hub.call(entity_id, action, **params)
+        except Exception:
+            log.exception("HomeKit: %s.%s%s failed", entity_id, action, params)
+    driver.async_add_job(run())
+
+
 class _EntityAccessory(Accessory):
     """Mirrors one hub entity; ``sync`` runs on every entity change."""
 
@@ -214,7 +227,7 @@ class _EntityAccessory(Accessory):
         raise NotImplementedError
 
     def call(self, action: str, **params) -> None:
-        self.driver.async_add_job(self.hub.call, self.entity_id, action, **params)
+        call_entity(self.driver, self.hub, self.entity_id, action, **params)
 
 
 class SensorAccessory(_EntityAccessory):

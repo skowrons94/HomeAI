@@ -166,21 +166,34 @@ class Metadata:
 
     # -- discovery ------------------------------------------------------------------
 
+    def _tmdb_specs(self) -> list[tuple]:
+        return [
+            ("trending", _("Trending this week"), "/trending/all/week", None, {}),
+            ("now_playing", _("In cinemas"), "/movie/now_playing", "movie", {"region": self.region}),
+            ("upcoming", _("Coming soon"), "/movie/upcoming", "movie", {"region": self.region}),
+            ("tv_popular", _("Popular series"), "/tv/popular", "series", {}),
+            ("on_the_air", _("New episodes"), "/tv/on_the_air", "series", {}),
+            ("movie_popular", _("Popular movies"), "/movie/popular", "movie", {}),
+            ("top_movies", _("Top rated movies"), "/movie/top_rated", "movie", {}),
+            ("top_tv", _("Top rated series"), "/tv/top_rated", "series", {}),
+        ]
+
+    def _cinemeta_specs(self) -> list[tuple]:
+        y = date.today().year
+        return [
+            ("movie_popular", _("Popular movies"), "movie", "/catalog/movie/top"),
+            ("tv_popular", _("Popular series"), "series", "/catalog/series/top"),
+            ("new_movies", _("Movies of {year}", year=y), "movie", f"/catalog/movie/year/genre={y}"),
+            ("new_series", _("Series of {year}", year=y), "series", f"/catalog/series/year/genre={y}"),
+            ("top_movies", _("Top rated movies"), "movie", "/catalog/movie/imdbRating"),
+            ("top_tv", _("Top rated series"), "series", "/catalog/series/imdbRating"),
+        ]
+
     async def sections(self) -> list[dict]:
         """Rows for the Discover page."""
         if self.provider == "tmdb":
-            specs = [
-                ("trending", _("Trending this week"), "/trending/all/week", None, {}),
-                ("now_playing", _("In cinemas"), "/movie/now_playing", "movie", {"region": self.region}),
-                ("upcoming", _("Coming soon"), "/movie/upcoming", "movie", {"region": self.region}),
-                ("tv_popular", _("Popular series"), "/tv/popular", "series", {}),
-                ("on_the_air", _("New episodes"), "/tv/on_the_air", "series", {}),
-                ("movie_popular", _("Popular movies"), "/movie/popular", "movie", {}),
-                ("top_movies", _("Top rated movies"), "/movie/top_rated", "movie", {}),
-                ("top_tv", _("Top rated series"), "/tv/top_rated", "series", {}),
-            ]
             out = []
-            for key, title, path, t, params in specs:
+            for key, title, path, t, params in self._tmdb_specs():
                 try:
                     data = await self._tmdb(path, ttl=3 * 3600, **params)
                 except Exception as err:
@@ -192,26 +205,42 @@ class Metadata:
                     items = [i for i in items if (i["release_date"] or "") >= today] or items
                 out.append({"key": key, "title": title, "items": items})
             return out
-        specs = [
-            ("movie_popular", _("Popular movies"), "movie", "/catalog/movie/top.json"),
-            ("tv_popular", _("Popular series"), "series", "/catalog/series/top.json"),
-            ("new_movies", _("Movies of {year}", year=date.today().year), "movie",
-             f"/catalog/movie/year/genre={date.today().year}.json"),
-            ("new_series", _("Series of {year}", year=date.today().year), "series",
-             f"/catalog/series/year/genre={date.today().year}.json"),
-            ("top_movies", _("Top rated movies"), "movie", "/catalog/movie/imdbRating.json"),
-            ("top_tv", _("Top rated series"), "series", "/catalog/series/imdbRating.json"),
-        ]
         out = []
-        for key, title, t, path in specs:
+        for key, title, t, path in self._cinemeta_specs():
             try:
-                data = await self._get(CINEMETA + path, ttl=6 * 3600)
+                data = await self._get(CINEMETA + path + ".json", ttl=6 * 3600)
             except Exception as err:
                 log.warning("Cinemeta %s: %s", path, err)
                 continue
             out.append({"key": key, "title": title,
                         "items": [self._norm_cinemeta(m, t) for m in data.get("metas", [])[:40]]})
         return out
+
+    async def section_page(self, key: str, page: int = 1) -> dict:
+        """One Discover row as a paged list ("See all"): {key, title, items, page, has_more}."""
+        page = max(1, page)
+        if self.provider == "tmdb":
+            for k, title, path, t, params in self._tmdb_specs():
+                if k != key:
+                    continue
+                data = await self._tmdb(path, ttl=3 * 3600, page=page, **params)
+                items = [x for x in (self._norm_tmdb(i, t) for i in data.get("results", [])) if x]
+                if key == "upcoming":
+                    today = date.today().isoformat()
+                    items = [i for i in items if (i["release_date"] or "") >= today]
+                return {"key": key, "title": title, "items": items, "page": page,
+                        "has_more": page < min(data.get("total_pages", 1), 500)}
+        else:
+            for k, title, t, path in self._cinemeta_specs():
+                if k != key:
+                    continue
+                skip = (page - 1) * CINEMETA_PAGE
+                sep = "&" if "=" in path else "/"
+                data = await self._get(f"{CINEMETA}{path}{sep}skip={skip}.json", ttl=6 * 3600)
+                metas = data.get("metas", [])
+                return {"key": key, "title": title, "items": [self._norm_cinemeta(m, t) for m in metas],
+                        "page": page, "has_more": len(metas) >= CINEMETA_PAGE * 0.9}
+        raise KeyError(key)
 
     # -- genres ---------------------------------------------------------------------
 
@@ -320,14 +349,16 @@ class Metadata:
                 out[g["id"]] = pick
         return out
 
-    async def search(self, query: str) -> list[dict]:
+    async def search(self, query: str, page: int = 1) -> list[dict]:
+        page = max(1, page)
         if self.provider == "tmdb":
-            data = await self._tmdb("/search/multi", ttl=3600, query=query, include_adult="false")
+            data = await self._tmdb("/search/multi", ttl=3600, query=query, include_adult="false", page=page)
             items = [x for x in (self._norm_tmdb(i) for i in data.get("results", [])) if x]
             return sorted(items, key=lambda i: -(i.get("votes") or 0) * (2 if i["poster"] else 1))
         lists = []
         for t in ("movie", "series"):
-            data = await self._get(f"{CINEMETA}/catalog/{t}/top/search={query}.json", ttl=3600)
+            skip = f"&skip={(page - 1) * CINEMETA_PAGE}" if page > 1 else ""
+            data = await self._get(f"{CINEMETA}/catalog/{t}/top/search={query}{skip}.json", ttl=3600)
             lists.append([self._norm_cinemeta(m, t) for m in data.get("metas", [])[:20]])
         # interleave so a series isn't buried under 20 movies (and vice versa)
         return [i for pair in zip(*lists) for i in pair] + lists[0][len(lists[1]):] + lists[1][len(lists[0]):]

@@ -79,3 +79,32 @@
   .heat-trow { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .heat-trow > button { grid-column: 2; justify-self: end; }
 }
+
+/* weekly time program */
+.heat-prog { display: flex; flex-direction: column; gap: 14px; }
+.heat-prog-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.heat-prog-head .stack { gap: 2px; min-width: 0; }
+.heat-levels { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.heat-level { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--surface-2);
+              border-left: 4px solid var(--c); }
+.heat-level.comfort { --c: #ff7a45; }
+.heat-level.economy { --c: #6c8cd5; }
+.heat-level-ctl { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.heat-level-ctl b { font-size: 20px; font-variant-numeric: tabular-nums; }
+.heat-level-ctl button { width: 36px; height: 36px; font-size: 20px; }
+.heat-pweek { display: flex; flex-direction: column; gap: 6px; }
+.heat-prow, .heat-pticks { display: grid; grid-template-columns: 36px minmax(0, 1fr); column-gap: 10px; align-items: center; }
+.heat-pday { font-size: 12.5px; font-weight: 600; text-transform: capitalize; color: var(--muted); }
+.heat-prow.today .heat-pday { color: var(--text); }
+.heat-pbar { position: relative; height: 16px; border-radius: 6px; background: var(--surface-2); overflow: hidden; }
+.heat-pseg { position: absolute; top: 0; bottom: 0; }
+.heat-pseg.comfort { background: #ff7a45; }
+.heat-pseg.economy { background: color-mix(in srgb, #6c8cd5 35%, transparent); }
+.heat-pbar .heat-nowmark { top: -2px; bottom: -2px; }
+.heat-pspans { grid-column: 2; font-size: 11.5px; margin-top: -2px; }
+.heat-pticks > div { position: relative; height: 14px; font-size: 11px; color: var(--muted); }
+.heat-pticks > div span { position: absolute; transform: translateX(-50%); }
+.heat-pticks > div span:first-child { transform: none; }
+.heat-pticks > div span:last-child { transform: translateX(-100%); }
+.heat-pnote { font-size: 12px; }
+@media (max-width: 420px) { .heat-levels { grid-template-columns: 1fr; } }

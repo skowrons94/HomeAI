@@ -180,3 +180,32 @@ def delete_video_with_subs(video: str, roots: list[str]) -> dict:
     if not targets:
         raise FileNotFoundError(_("The file is no longer there"))
     return delete_paths(targets, roots)
+
+
+def root_problem(root: str, store=None, write: bool = True) -> str | None:
+    """Why a library root can't be used right now (None when it can).
+
+    A network share that dropped leaves its empty mount-point directory behind: it
+    "exists", so a plain isdir() check passes, a scan finds nothing and wipes the
+    index, and an import writes onto the SD card or fails with "Permission denied".
+    So besides existence and write access, remember the device the root lived on
+    while it had content (``store`` kv) and refuse an empty root on another device.
+    """
+    if not root:
+        return _("folder not set")
+    try:
+        with os.scandir(root) as it:  # listing also triggers a systemd automount
+            empty = next(it, None) is None
+        st = os.stat(root)
+    except OSError as err:
+        return _("{path} is not reachable ({err}) - is the NAS mounted?", path=root,
+                 err=err.strerror or err)
+    key = f"media.root_dev.{hid(os.path.abspath(root))}"
+    known = store.get(key) if store is not None else None
+    if empty and known is not None and known != st.st_dev:
+        return _("{path} is empty and not on its usual disk - is the NAS mounted?", path=root)
+    if write and not os.access(root, os.W_OK | os.X_OK):
+        return _("{path} is not writable - is the NAS mounted?", path=root)
+    if store is not None and not empty and known != st.st_dev:
+        store.set(key, st.st_dev)
+    return None

@@ -58,6 +58,35 @@ def test_metadata_discover():
     assert [x["id"] for x in asyncio.run(md.genres("movie"))] == ["Action", "Comedy"]
 
 
+def test_section_page():
+    md = Metadata.__new__(Metadata)
+    md.key, md.language, md.region = "k", "it-IT", "IT"
+    calls = []
+
+    async def tmdb(path, ttl=0, persist=False, **params):
+        calls.append((path, params))
+        return {"results": [{"id": 1, "title": "Film", "release_date": "2020-01-01"}], "total_pages": 3}
+    md._tmdb = tmdb
+    r = asyncio.run(md.section_page("top_movies", 2))
+    assert calls[0] == ("/movie/top_rated", {"page": 2}) and r["has_more"] and r["items"][0]["id"] == "tmdb:1"
+    try:
+        asyncio.run(md.section_page("nope"))
+        raise AssertionError("unknown key")
+    except KeyError:
+        pass
+    md.key = ""
+    urls = []
+
+    async def get(url, params=None, ttl=0, persist=False):
+        urls.append(url)
+        return {"metas": [{"imdb_id": "tt1", "name": "A"}] * 50}
+    md._get = get
+    asyncio.run(md.section_page("tv_popular", 3))
+    asyncio.run(md.section_page("new_movies", 2))
+    assert urls[0].endswith("/catalog/series/top/skip=100.json"), urls
+    assert urls[1].endswith("&skip=50.json") and "genre=" in urls[1], urls
+
+
 def plugin(key, movies, series, tx_ok, with_storage=False):
     p = MediaPlugin.__new__(MediaPlugin)
     p.metadata = SimpleNamespace(key=key)
@@ -84,5 +113,5 @@ def test_attention():
 
 
 if __name__ == "__main__":
-    test_parsing(); test_metadata_discover(); test_attention()
+    test_parsing(); test_metadata_discover(); test_section_page(); test_attention()
     print("media genres/attention OK")

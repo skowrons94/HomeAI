@@ -247,6 +247,12 @@ class FakeDev:
     def get_comfort_temp_value(self, z):
         return 21.0
 
+    def get_zone_economy_temp_value(self, z):
+        return 18.0
+
+    def get_target_temp_value(self, z):  # ZoneDesiredTemp: what the zone works to now
+        return 21.0
+
     def get_zone_heat_request_value(self, z):
         return True
 
@@ -284,7 +290,19 @@ def test_plugin_and_routes():
         # a cloud failure keeps the last data and carries a note
         p.heat.error, p.heat.error_ts = "boom", 1.0
         assert json.loads(asyncio.run(p.r_today(Req())).text)["error"] == "boom"
-        assert p.routes()[0].path == "/today" and len(p.routes()) == 6
+        assert p.routes()[0].path == "/today" and len(p.routes()) == 7
+        # the setpoint shown is ZoneDesiredTemp (program level or a change at the thermostat),
+        # not the comfort level: on the real boiler they were 18.0 vs 19.5 in the economy slot
+        st = hub.entities["ariston.zone1"].state
+        assert st["target_temperature"] == 21.0 and st["program_level"] == "comfort"
+        FakeDev.get_target_temp_value = lambda self, z: 18.0
+        p._push_state()
+        st = hub.entities["ariston.zone1"].state
+        assert (st["target_temperature"], st["comfort_temperature"], st["economy_temperature"],
+                st["program_level"]) == (18.0, 21.0, 18.0, "economy"), st
+        FakeDev.get_target_temp_value = lambda self, z: 20.0           # changed at the thermostat
+        p._push_state()
+        assert hub.entities["ariston.zone1"].state["program_level"] == "override"
         keys = {f["key"] for f in AristonPlugin.schema}
         assert {"gas_price", "gas_kwh_per_m3", "energy_interval", "latitude", "longitude"} <= keys
 

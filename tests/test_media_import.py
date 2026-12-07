@@ -33,6 +33,8 @@ def make(tmp, mode, shows=None):
                              metadata=FakeMeta())
     cfg = {"download_dir": f"{tmp}/dl", "movies_dir": f"{tmp}/movies",
            "series_dir": f"{tmp}/series", "post_process": mode}
+    for k in ("movies_dir", "series_dir"):  # the library roots exist (a NAS share is mounted)
+        os.makedirs(cfg[k], exist_ok=True)
     d = Downloads(plugin, cfg)
 
     async def no_remove(h, delete_data):
@@ -125,8 +127,49 @@ def test_anime_absolute_numbers():
             "Show/Season 2/Show - S02E04 - Ep 4.mkv"], out
 
 
+def test_dropped_share_waits_and_keeps_torrent():
+    """2026-11-26 on the Pi: the NAS share dropped, /mnt/media was an empty root-owned
+    directory, and imports removed the torrent and then failed with "Permission denied"."""
+    from hub.plugins.media.downloads import LibraryUnavailable
+    from hub.plugins.media.files import root_problem
+    with tempfile.TemporaryDirectory() as tmp:
+        files = ["Film (2024) 1080p.mkv"]
+        touch(f"{tmp}/dl/{files[0]}", 40_000_000)
+        d = make(tmp, "move")
+        removed = []
+
+        async def remove(h, delete_data):
+            removed.append(h)
+        d._remove_torrent = remove
+        row = {"hash": "z", "type": "movie", "title": "Film", "year": 2024, "season": None,
+               "episode": None, "file_idx": None, "quality": "1080p", "data": {}}
+        t = {"downloadDir": f"{tmp}/dl", "files": [{"name": files[0], "length": 40_000_000}]}
+        # while the library had content, its device is remembered
+        touch(f"{tmp}/movies/Old (2000)/Old (2000).mkv", 10)
+        assert root_problem(f"{tmp}/movies", d.store) is None
+        # now it is empty and on "another device": the mount point left behind by a dropped share
+        import shutil
+        shutil.rmtree(f"{tmp}/movies/Old (2000)")
+        key = next(k for k in [r["key"] for r in d.store.query("SELECT key FROM kv")] if k.startswith("media.root_dev."))
+        d.store.set(key, -1)
+        try:
+            asyncio.run(d._do_import(row, t))
+            raise AssertionError("import should wait")
+        except LibraryUnavailable as err:
+            assert "NAS" in str(err), err
+        assert removed == [] and os.path.exists(f"{tmp}/dl/{files[0]}")  # torrent and data untouched
+        # an unwritable or missing root is refused too
+        assert root_problem(f"{tmp}/nowhere", d.store)
+        os.chmod(f"{tmp}/series", 0o500)
+        try:
+            assert root_problem(f"{tmp}/series", d.store) and root_problem(f"{tmp}/series", d.store, write=False) is None
+        finally:
+            os.chmod(f"{tmp}/series", 0o700)
+
+
 if __name__ == "__main__":
     test_series_pack_move()
     test_movie_copy_single_file_from_pack()
     test_anime_absolute_numbers()
-    print("3 tests passed")
+    test_dropped_share_waits_and_keeps_torrent()
+    print("4 tests passed")

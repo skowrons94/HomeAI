@@ -5,7 +5,19 @@ import { t, api, h, icon, toast, sheet, ensureCss, act, debounce, fmt, bus, go, 
 const P = (path, opts) => api(`p/media/${path}`, opts);
 const FLAG = { it: "🇮🇹", en: "🇬🇧", fr: "🇫🇷", es: "🇪🇸", de: "🇩🇪", ru: "🇷🇺", uk: "🇺🇦", ko: "🇰🇷",
                ja: "🇯🇵", hi: "🇮🇳", pt: "🇵🇹", pl: "🇵🇱", zh: "🇨🇳", nl: "🇳🇱" };
-const tabList = () => [["discover", t("Discover")], ["watchlist", t("To watch")], ["downloads", t("Coming in")], ["library", t("Library")]];
+// what you already have comes first; Discover is for finding more
+const tabList = () => [["library", t("Library")], ["downloads", t("Coming in")], ["watchlist", t("To watch")], ["discover", t("Discover")]];
+const TABS = ["library", "downloads", "watchlist", "discover"];
+const lastTab = () => { try { const v = localStorage.getItem("casa.media.tab"); return TABS.includes(v) ? v : "library"; } catch { return "library"; } };
+const rememberTab = (v) => { try { if (TABS.includes(v)) localStorage.setItem("casa.media.tab", v); } catch {} };
+// back from a detail page lands where you were: scroll position per hash, for this tab session
+const saveScroll = () => { try { sessionStorage.setItem(`casa.media.scroll:${location.hash}`, String(window.scrollY)); } catch {} };
+const restoreScroll = () => {
+  let y = 0;
+  try { y = Number(sessionStorage.getItem(`casa.media.scroll:${location.hash}`)) || 0; } catch {}
+  try { sessionStorage.removeItem(`casa.media.scroll:${location.hash}`); } catch {}
+  if (y) requestAnimationFrame(() => window.scrollTo(0, y));
+};
 const enc = encodeURIComponent;
 // Cinemeta genres are English data (TMDB ones come already translated): namespaced keys,
 // since e.g. "History" is also a page title
@@ -50,26 +62,57 @@ export default {
     const results = h("div");
     const search = h("input", { type: "search", placeholder: t("Search movies & series…"),
                                 value: view === "search" ? rest.join("/") : "", enterkeyhint: "search" });
-    const tabs = h("div.tabs", tabList().map(([id, label]) =>
-      h(`button${view === id ? ".active" : ""}`, { onclick: () => go(`#/media/${id}`) }, label)));
+    const tabs = h("div.tabs");
+    const paintTabs = (active) => fill(tabs, ...tabList().map(([id, label]) =>
+      h(`button${active === id ? ".active" : ""}`, { onclick: () => go(`#/media/${id}`) }, label,
+        id === "downloads" && activeDl ? h("span.chip.accent.m-tabcount", String(activeDl)) : null)));
+    let activeDl = 0;
+    const start = view === "discover" || TABS.includes(view) ? view : view === "search" ? "" : lastTab();
+    paintTabs(start);
     root.append(
       h("div.m-head", h("h1", t("Media")),
         h("div.m-search", icon("search"), search)),
       tabs, h("div#m-warn"), results);
+    // the number of running downloads on its tab (and kept fresh from the hub's events)
+    const dlCount = (items) => { activeDl = items.filter((d) => ["queued", "downloading", "paused"].includes(d.state)).length;
+                                 if (alive) paintTabs(shown); };
+    let alive = true, shown = start, viewSeq = 0, viewOff = [];
+    const onBus = (fn) => { bus.addEventListener("media", fn); off.push(() => bus.removeEventListener("media", fn)); };
+    onBus((e) => e.detail.kind === "downloads" && dlCount(e.detail.items));
+    P("downloads").then(dlCount).catch(() => {});
+    // listeners of the view on screen only: a finished view must not repaint over the next one
+    const onView = (fn) => { const f = (e) => alive && fn(e); bus.addEventListener("media", f); viewOff.push(() => bus.removeEventListener("media", f)); };
+    const showView = async (v, args = []) => {
+      const mine = ++viewSeq;
+      viewOff.forEach((f) => f()); viewOff = [];
+      shown = TABS.includes(v) ? v : "";
+      paintTabs(shown);
+      results.classList.remove("m-stale");
+      try {
+        if (v === "watchlist") await renderWatchlist(results, onView);
+        else if (v === "downloads") await renderDownloads(results, onView);
+        else if (v === "library") await renderLibrary(results, onView);
+        else if (v === "search") await renderSearch(results, args.join("/"), () => mine === viewSeq);
+        else await renderDiscover(results, args[0], args[1], () => mine === viewSeq);
+      } catch (e) {
+        if (mine === viewSeq) fill(results, errorCard(e.message, { title: t("Couldn't load this page"), retry: () => showView(v, args) }));
+      }
+      if (mine === viewSeq) restoreScroll();
+    };
     // search in place (no hash navigation = no page re-render under the keyboard); a slower
     // older answer never replaces a newer one; Enter searches at once and closes the keyboard
     let lastQ = view === "search" ? rest.join("/").trim() : "";
     const runSearch = async (q) => {
+      if (!alive) return;
       q = q.trim();
       if (q === lastQ) return;
       lastQ = q;
       if (q.length < 2) {
-        if (!q) { history.replaceState(null, "", "#/media"); await renderDiscover(results); }
+        if (!q) { const back = lastTab(); history.replaceState(null, "", `#/media/${back}`); await showView(back); }
         return;
       }
       history.replaceState(null, "", `#/media/search/${enc(q)}`);
-      tabs.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
-      await renderSearch(results, q, () => lastQ === q);
+      await showView("search", [q]);
     };
     const doSearch = debounce(runSearch, 700);
     search.addEventListener("input", () => doSearch(search.value));
@@ -77,14 +120,17 @@ export default {
       if (e.key === "Enter") { e.preventDefault(); search.blur(); runSearch(search.value); }
     });
 
-    P("status").then((s) => { status = s; warnings(root.querySelector("#m-warn"), s); }).catch(() => {});
+    P("status").then((s) => { status = s; if (alive) warnings(root.querySelector("#m-warn"), s); }).catch(() => {});
 
-    if (view === "search") await renderSearch(results, rest.join("/"));
-    else if (view === "watchlist") await renderWatchlist(results, on);
-    else if (view === "downloads") await renderDownloads(results, on);
-    else if (view === "library") await renderLibrary(results);
-    else await renderDiscover(results, rest[0], rest[1]);
-    return cleanup;
+    if (view === "search") await showView("search", [rest.join("/")]);
+    else {
+      const v = start;
+      rememberTab(v);
+      // "#/media" opens the tab you used last; a link to #/media/discover still means Discover
+      if (!args.length && v !== "discover") history.replaceState(null, "", `#/media/${v}`);
+      await showView(v, v === "discover" ? rest : []);
+    }
+    return () => { alive = false; viewOff.forEach((f) => f()); cleanup(); };
   },
 };
 
@@ -100,7 +146,7 @@ function warnings(el, s) {
 
 function poster(it, clickable = true) {
   clickable = clickable !== false;  // Array.map passes the index (0 on the first card!)
-  const open = () => it.id && it.type ? go(itemHash(it)) : toast(t("This title can't be opened (no id)"), true);
+  const open = () => it.id && it.type ? (saveScroll(), go(itemHash(it))) : toast(t("This title can't be opened (no id)"), true);
   const img = it.poster ? h("img", { src: it.poster, loading: "lazy", alt: "" }) : h("div.ph", it.title);
   return h("div.poster", { onclick: clickable ? open : null, title: it.title,
                           style: clickable ? null : { cursor: "default" } },
@@ -175,7 +221,56 @@ function genreTiles(list, kind, onPick) {
   return grid;
 }
 
-async function renderDiscover(el, kind, genre) {
+/** An endless grid: `fetchPage(page)` -> {items, has_more}; loads on "More" and when the end scrolls into view. */
+function pagedGrid(fetchPage, { errTitle, current = () => true, minFill = 12, keep = (x) => true } = {}) {
+  const grid = h("div.m-grid");
+  const more = h("button", t("More"));
+  const box = h("div.m-more", more);
+  let page = 0, busy = false, done = false, gen = 0, io = null;
+  const live = () => current() && grid.isConnected !== false;
+  async function next() {
+    if (busy || done) return;
+    busy = true; more.disabled = true;
+    const my = gen;
+    try {
+      // a filtered page can come out thin: keep fetching until the grid has something to show
+      while (!done) {
+        const r = await fetchPage(page + 1);
+        if (my !== gen || !current()) return;
+        page = r.page || page + 1;
+        grid.querySelectorAll(".skel").forEach((x) => x.remove());
+        grid.append(...r.items.filter(keep).map((it) => poster(it)));
+        done = !r.has_more;
+        if (grid.children.length >= minFill) break;
+      }
+      if (!grid.children.length && done) box.replaceChildren(h("div.empty", t("Nothing found.")));
+      else if (done) box.replaceChildren();
+    } catch (e) {
+      grid.querySelectorAll(".skel").forEach((x) => x.remove());
+      if (my === gen) box.replaceChildren(errorCard(e.message, { title: t("Couldn't load more"),
+        retry: () => { box.replaceChildren(more); busy = false; next(); } }));
+    } finally { if (my === gen) { busy = false; more.disabled = false; } }
+  }
+  more.onclick = next;
+  const reset = () => {
+    gen++; page = 0; busy = false; done = false;
+    grid.replaceChildren(...skeletons(6));
+    box.replaceChildren(more);
+    return next();
+  };
+  if ("IntersectionObserver" in window) {
+    io = new IntersectionObserver((e) => {
+      if (!current() || !grid.isConnected) { io.disconnect(); return; }
+      if (e[0].isIntersecting && page) next();
+    }, { rootMargin: "400px" });
+    io.observe(box);
+  }
+  grid.append(...skeletons(6));
+  return { grid, box, reset, start: next };
+}
+
+async function renderDiscover(el, kind, genre, current = () => true) {
+  if (kind === "list") return renderSectionList(el, genre, current);
   kind = kind === "series" ? "series" : "movie";
   genre = genre ? decodeURIComponent(genre) : "";
   let mode = genre === "genres" ? "genres" : genre ? "genre" : "home";
@@ -183,12 +278,13 @@ async function renderDiscover(el, kind, genre) {
   let sort = "popular", year = "";
   const out = h("div");
   const seg = h("div.seg.m-kind");
-  const gbtn = h("button.m-gbtn", { onclick: () => open("genres") });
+  const gbtn = h("button.m-gbtn");
   const strip = h("div.m-strip", seg, gbtn);
   const cache = {};   // kind -> genres
   let token = null;
-  const setHash = () => history.replaceState(null, "",
-    mode === "genre" ? `#/media/discover/${kind}/${enc(genre)}` : mode === "genres" ? `#/media/discover/${kind}/genres` : "#/media");
+  const alive = () => current();
+  const setHash = () => alive() && history.replaceState(null, "", mode === "genre" ? `#/media/discover/${kind}/${enc(genre)}`
+    : mode === "genres" ? `#/media/discover/${kind}/genres` : "#/media/discover");
   const paintStrip = () => {
     fill(seg, ...[["movie", t("Movies")], ["series", t("Series")]].map(([k, l]) =>
       h(`button${k === kind ? ".active" : ""}`, { onclick: () => { if (k !== kind) { kind = k; open(mode === "home" ? "home" : "genres"); } } }, l)));
@@ -218,77 +314,34 @@ async function renderDiscover(el, kind, genre) {
   }
 
   function genreGrid(mine, g) {
-    const grid = h("div.m-grid");
-    const more = h("button", t("More"));
-    const box = h("div.m-more", more);
-    let page = 0, busy = false, done = false;
-    async function next() {
-      if (busy || done) return;
-      busy = true; more.disabled = true;
-      try {
-        const r = await P(`discover/genre?type=${kind}&genre=${enc(genre)}&page=${page + 1}&sort=${sort}&year=${enc(year)}`);
-        if (mine !== token) return;
-        page = r.page;
-        grid.querySelectorAll(".skel").forEach((x) => x.remove());
-        grid.append(...withImage(r.items).map((it) => poster(it)));
-        done = !r.has_more;
-        if (!grid.children.length && done) box.replaceChildren(h("div.empty", t("Nothing found.")));
-        else if (done) box.replaceChildren();
-        else if (grid.children.length < 12) { busy = false; return next(); }   // a filtered page came out thin: keep going
-      } catch (e) {
-        grid.querySelectorAll(".skel").forEach((x) => x.remove());
-        if (mine === token) box.replaceChildren(errorCard(e.message, { title: t("Couldn't load genre"), retry: () => { done = false; box.replaceChildren(more); next(); } }));
-      } finally { busy = false; more.disabled = false; }
-    }
-    more.onclick = next;
+    const pg = pagedGrid((page) => P(`discover/genre?type=${kind}&genre=${enc(genre)}&page=${page}&sort=${sort}&year=${enc(year)}`),
+      { errTitle: t("Couldn't load genre"), current: () => mine === token && alive(), keep: (it) => it.poster });
     const sortSeg = h("div.seg.m-sort");
     const paintSort = () => fill(sortSeg, ...SORTS().map(([k, l]) =>
-      h(`button${k === sort ? ".active" : ""}`, { onclick: () => { sort = k; paintSort(); reset(); } }, l)));
+      h(`button${k === sort ? ".active" : ""}`, { onclick: () => { sort = k; paintSort(); pg.reset(); } }, l)));
     const yearSel = h("select.m-year", { "aria-label": t("Year"),
-      onchange: (e) => { year = e.target.value; reset(); } },
+      onchange: (e) => { year = e.target.value; pg.reset(); } },
       h("option", { value: "" }, t("Any year")),
       YEARS().map(([v, l]) => h("option", { value: v }, l)));
     yearSel.value = year;
-    function reset() {
-      const m = token = {};
-      mine = m;
-      page = 0; busy = false; done = false;
-      grid.replaceChildren(...skeletons(6));
-      box.replaceChildren(more);
-      next();
-    }
     paintSort();
     fill(out,
       h("div.m-ghead",
         h("button.ghost", { onclick: () => open("genres") }, icon("left"), t("Genres")),
         h("h2", genreName(g ? g.name : genre))),
       h("div.m-gctl", sortSeg, yearSel),
-      grid, box);
-    grid.append(...skeletons(6));
-    if ("IntersectionObserver" in window) {
-      new IntersectionObserver((e) => e[0].isIntersecting && page && mine === token && next(),
-                               { rootMargin: "400px" }).observe(box);
-    }
-    next();
+      pg.grid, pg.box);
+    pg.start();
   }
   async function rows(mine) {
     fill(out, skelRail(), skelRail());
-    const lib = Promise.all(["movies", "series"].map((k) => P(`library?kind=${k}`).then((r) =>
-      r.items.filter((x) => x.poster && x.meta_id).map((x) => ({ ...x, type: k === "movies" ? "movie" : "series", id: x.meta_id }))).catch(() => [])));
-    let d;
-    let err = null;
+    let d, err = null;
     try { d = await P("discover"); } catch (e) { err = e; d = { sections: [] }; }
-    const mineLib = (await lib).flat().sort((a, b) => (b.mtime || 0) - (a.mtime || 0)).slice(0, 20);
     if (mine !== token) return;
-    const by = (...keys) => keys.map((k) => d.sections.find((s) => s.key === k)).find((s) => s && withImage(s.items).length);
-    const secs = [
-      mineLib.length && { title: t("In your library"), items: mineLib.map((x) => ({ ...x, in_library: false })) },
-      by("movie_popular"), by("tv_popular"),
-      by("now_playing", "new_movies", "on_the_air", "new_series", "upcoming")
-        && { ...by("now_playing", "new_movies", "on_the_air", "new_series", "upcoming"), title: t("What's new") },
-    ].filter(Boolean);
+    const secs = d.sections.filter((s) => withImage(s.items).length);
     fill(out, ...secs.map((s) => [
-      h("div.section", h("h2", s.title)),
+      h("div.section", h("h2", s.title),
+        h("a.m-seeall", { href: `#/media/discover/list/${enc(s.key)}` }, t("See all"), icon("right"))),
       h("div.m-row", withImage(s.items).map((it) => poster(it))),
     ]).flat());
     if (!secs.length) fill(out, errorCard(err?.message, { title: t("Couldn't reach the movie database."),
@@ -299,16 +352,62 @@ async function renderDiscover(el, kind, genre) {
   await show();
 }
 
+// "See all" of one Discover row: the whole list, page after page
+async function renderSectionList(el, key, current) {
+  key = decodeURIComponent(key || "");
+  const first = await P(`discover/section?key=${enc(key)}&page=1`);
+  const pg = pagedGrid((page) => page === 1 ? Promise.resolve(first) : P(`discover/section?key=${enc(key)}&page=${page}`),
+    { current, keep: (it) => it.poster });
+  // page 1 is already here: show it, then continue from page 2
+  fill(el, h("div.m-ghead",
+    h("button.ghost", { onclick: () => go("#/media/discover") }, icon("left"), t("Discover")),
+    h("h2", first.title)), pg.grid, pg.box);
+  pg.start();
+}
+
 async function renderSearch(el, q, current = () => true) {
   // keep the previous results on screen (dimmed) while the new ones load: no jumping
   if (el.querySelector(".m-grid") && !el.querySelector(".skel")) el.classList.add("m-stale");
   else fill(el, h("div.m-grid", skeletons(6)));
-  let items;
-  try { items = await P(`search?q=${enc(q)}`); } finally { if (current()) el.classList.remove("m-stale"); }
+  let first;
+  try { first = await P(`search?q=${enc(q)}`); }
+  catch (e) {
+    if (!current()) return;
+    el.classList.remove("m-stale");
+    fill(el, errorCard(e.message, { title: t("Search failed"), retry: () => renderSearch(el, q, current) }));
+    return;
+  }
   if (!current()) return;
-  fill(el, 
-    h("div.section", h("h2", t("Results for “{q}”", { q })), h("span.muted", items.length)),
-    items.length ? h("div.m-grid", items.map((it) => poster(it))) : h("div.empty", t("Nothing found.")));
+  el.classList.remove("m-stale");
+  let kind = "all";   // all | movie | series
+  const seg = h("div.seg.m-kind");
+  const listBox = h("div");
+  let all = [...first], page = 1, busy = false, more = first.length >= 10;
+  const moreBtn = h("button", { onclick: () => load() }, t("More"));
+  const paint = () => {
+    const items = all.filter((it) => kind === "all" || it.type === kind);
+    fill(seg, ...[["all", t("All")], ["movie", t("Movies")], ["series", t("Series")]].map(([k, l]) =>
+      h(`button${k === kind ? ".active" : ""}`, { onclick: () => { kind = k; paint(); } }, l)));
+    fill(listBox, items.length ? h("div.m-grid", items.map((it) => poster(it))) : h("div.empty", t("Nothing found.")),
+      more ? h("div.m-more", moreBtn) : null);
+  };
+  async function load() {
+    if (busy) return;
+    busy = true; moreBtn.disabled = true;
+    try {
+      const r = await P(`search?q=${enc(q)}&page=${page + 1}`);
+      if (!current()) return;
+      page++;
+      const seen = new Set(all.map((x) => `${x.type}:${x.id}`));
+      const fresh = r.filter((x) => !seen.has(`${x.type}:${x.id}`));
+      all.push(...fresh);
+      more = fresh.length > 0;
+      paint();
+    } catch (e) { toast(e.message, true); }
+    finally { busy = false; moreBtn.disabled = false; }
+  }
+  fill(el, h("div.section", h("h2", t("Results for “{q}”", { q })), seg), listBox);
+  paint();
 }
 
 // ---------------------------------------------------------------- detail
@@ -475,9 +574,14 @@ async function seasonsView(it, on) {
   const paintSeg = () => fill(seg, ...seasons.map((s) =>
     h(`button${s.season === current ? ".active" : ""}`, { onclick: () => { current = s.season; paintSeg(); load(); } },
       `S${s.season}`, s.in_library ? h("span.small", { style: { opacity: .7 } }, ` ${s.in_library}/${s.episodes ?? "?"}`) : null)));
+  let seq = 0;
   async function load() {
+    const my = ++seq, season = current;
     fill(list, loading());
-    const eps = await P(`episodes/series/${enc(it.id)}/${current}`);
+    let eps;
+    try { eps = await P(`episodes/series/${enc(it.id)}/${season}`); }
+    catch (e) { if (my === seq) fill(list, errorCard(e.message, { title: t("Couldn't load the episodes"), retry: load })); return; }
+    if (my !== seq) return;
     const missing = eps.filter((e) => e.aired && !e.in_library && !e.downloading);
     fill(list, 
       h("div.row.wrap", { style: { margin: "10px 0" } },
@@ -572,16 +676,18 @@ const WSTATUS = { in_library: "ok", downloading: "accent", found: "accent", up_t
 
 async function renderWatchlist(el, on) {
   const paint = async () => {
-    const items = await P("watchlist");
+    let items;
+    try { items = await P("watchlist"); }
+    catch (e) { fill(el, errorCard(e.message, { title: t("Couldn't load your list"), retry: paint })); return; }
     if (!items.length) {
       fill(el, emptyState("heart", t("Tap the heart on a film or series and I'll tell you when it's ready to watch."),
-                          t("Discover movies"), "#/media"));
+                          t("Discover movies"), "#/media/discover"));
       return;
     }
     fill(el, h("div.section", h("h2", t("To watch")), h("span.muted", items.length)),
       h("div.list", items.map((w) => h("div.item",
-        w.poster ? h("img", { src: w.poster, style: { width: "46px", height: "69px", borderRadius: "6px", objectFit: "cover" } }) : null,
-        h("div.stack", { style: { gap: "4px", flex: 1, minWidth: 0, cursor: "pointer" }, onclick: () => go(`#/media/${w.type}/${enc(w.id)}`) },
+        w.poster ? h("img", { src: w.poster, alt: "", loading: "lazy", style: { width: "46px", height: "69px", borderRadius: "6px", objectFit: "cover", flex: "none" } }) : null,
+        h("div.stack", { style: { gap: "4px", flex: 1, minWidth: 0, cursor: "pointer" }, onclick: () => { saveScroll(); go(`#/media/${w.type}/${enc(w.id)}`); } },
           h("b.ellipsis", w.title, w.year ? h("span.muted", ` (${w.year})`) : ""),
           h("div.row.wrap", h(`span.chip${WSTATUS[w.status] ? "." + WSTATUS[w.status] : ""}`, wlabel(w.status || "new")),
             h("span.small.muted", w.note || ""),
@@ -718,7 +824,7 @@ async function renderDownloads(el, on) {
     fill(el, 
       h("div.section", h("h2", t("Downloading")), h("span.muted", active.length)),
       active.length ? h("div.list", active.map(dlRow))
-        : emptyState("download", t("Nothing is downloading right now."), t("Discover movies"), "#/media"),
+        : emptyState("download", t("Nothing is downloading right now."), t("Discover movies"), "#/media/discover"),
       done.length ? [h("div.section", h("h2", t("Finished"))), h("div.list", done.slice(0, 30).map(dlRow))] : null);
   };
   fill(el, loading());
@@ -728,20 +834,42 @@ async function renderDownloads(el, on) {
 
 // ---------------------------------------------------------------- library
 
-async function renderLibrary(el) {
+const LSORTS = () => [["recent", t("Recently added")], ["title", t("Title")], ["year", t("Year")], ["size", t("Size")]];
+
+async function renderLibrary(el, on) {
   fill(el, loading());
-  let kind = "movies";
-  let genre = "";
+  let kind = "movies", genre = "", sort = "recent", q = "", seq = 0;
+  const libPoster = (x, k) => {
+    const type = k === "movies" ? "movie" : "series";
+    const it = { ...x, type, id: x.meta_id, in_library: false };
+    const card = poster(it, !!x.meta_id);
+    // not matched to the movie database (no detail page): a movie can still be saved to the phone / deleted
+    if (!x.meta_id && x.file_id) { card.style.cursor = "pointer"; card.onclick = () => openFileSheet(x.title, x.file_id, load); }
+    return card;
+  };
   const grid = h("div");
+  const recent = h("div");
+  const active = h("div");
   const genreSel = h("select.m-year", { "aria-label": t("Genres"), onchange: (e) => { genre = e.target.value; load(); } });
+  const sortSel = h("select.m-year", { "aria-label": t("Sort"), onchange: (e) => { sort = e.target.value; load(); } },
+    LSORTS().map(([v, l]) => h("option", { value: v }, l)));
+  const find = h("input.m-lfind", { type: "search", placeholder: t("Filter this list…"), "aria-label": t("Filter this list…") });
+  find.addEventListener("input", debounce(() => { q = find.value.trim(); load(); }, 300));
   const stats = h("div.m-libstat");
-  const scanBtn = h("button", { onclick: () => act(async () => { await P("library/scan", { body: {} }); toast(t("Library rescanned")); load(); }, scanBtn) },
+  const scanBtn = h("button", { onclick: () => act(async () => { await P("library/scan", { body: {} }); toast(t("Library rescanned")); load(); loadRecent(); }, scanBtn) },
     icon("refresh"), t("Rescan"));
   const seg = h("div.seg");
   const paintSeg = () => fill(seg, ...[["movies", t("Movies")], ["series", t("Series")]].map(([k, l]) =>
     h(`button${k === kind ? ".active" : ""}`, { onclick: () => { kind = k; genre = ""; paintSeg(); load(); } }, l)));
   async function load() {
-    const r = await P(`library?kind=${kind}${genre ? `&genre=${enc(genre)}` : ""}`);
+    const my = ++seq;
+    const qs = new URLSearchParams({ kind, sort });
+    if (genre) qs.set("genre", genre);
+    if (q) qs.set("q", q);
+    let r;
+    try { r = await P(`library?${qs}`); }
+    catch (e) { if (my === seq) fill(grid, errorCard(e.message, { title: t("Couldn't load the library"), retry: load })); return; }
+    if (my !== seq) return;
     const s = r.stats;
     fill(genreSel, h("option", { value: "" }, t("All genres")),
       (r.genres || []).map((g) => h("option", { value: g.id }, `${genreName(g.name)} (${g.count})`)));
@@ -750,28 +878,57 @@ async function renderLibrary(el) {
     stats.textContent = `${t("{n} films", { n: s.movies })} · ${t("{n} series", { n: s.shows })}`;
     const missing = [!s.movies_dir_ok && t("movies folder not found: {dir}", { dir: s.movies_dir || t("(not set)") }),
                      !s.series_dir_ok && t("series folder not found: {dir}", { dir: s.series_dir || t("(not set)") })].filter(Boolean);
-    fill(grid, 
+    fill(grid,
       missing.length ? h("div.m-banner", "📁", h("div", missing.join(" · "), t(" - is the NAS mounted?"))) : null,
-      r.items.length ? h("div.m-grid", r.items.map((x) => poster({
-        ...x, type: kind === "movies" ? "movie" : "series", id: x.meta_id,
-        in_library: false, title: x.title, year: x.year,
-      }, !!x.meta_id))) : genre ? h("div.empty", t("Nothing found.")) : emptyState("film", t("Your library is empty. Films you download will show up here."),
-                                                                       t("Discover movies"), "#/media"));
+      r.items.length ? h("div.m-grid", r.items.map((x) => libPoster(x, kind)))
+        : genre || q ? h("div.empty", t("Nothing found."))
+        : emptyState("film", t("Your library is empty. Films you download will show up here."),
+                     t("Discover movies"), "#/media/discover"));
   }
+  // newest additions across films and series, always first on the page
+  async function loadRecent() {
+    try {
+      const both = await Promise.all(["movies", "series"].map((k) =>
+        P(`library?kind=${k}&sort=recent`).then((r) => r.items.map((x) => ({ x, k })))));
+      const top = both.flat().sort((a, b) => (b.x.mtime || 0) - (a.x.mtime || 0)).slice(0, 16);
+      fill(recent, top.length ? [h("div.section", h("h2", t("Recently added"))),
+        h("div.m-row", top.map(({ x, k }) => libPoster(x, k)))] : null);
+    } catch { fill(recent); }
+  }
+  // what is on its way in, from the live download feed
+  let prevActive = null;
+  const paintActive = (items) => {
+    const act = items.filter((d) => ["queued", "downloading", "paused"].includes(d.state));
+    if (prevActive != null && act.length < prevActive) setTimeout(() => { load(); loadRecent(); }, 3000);  // something finished: the import follows
+    prevActive = act.length;
+    fill(active, act.length ? [h("div.section", h("h2", t("Downloading")), h("span.muted", act.length),
+      h("a.m-seeall", { href: "#/media/downloads" }, t("See all"), icon("right"))),
+      h("div.list", act.slice(0, 4).map(dlRow))] : null);
+  };
+  on((e) => e.detail.kind === "downloads" && paintActive(e.detail.items));
+  on((e) => e.detail.kind === "library" && (load(), loadRecent()));
+  P("downloads").then(paintActive).catch(() => {});
   if (!status) status = await P("status").catch(() => null);
   const scanSlot = h("div");
   subsMod().then((m) => scanSlot.append(m.scanCard())).catch(() => {});
-  const tech = await sourcesPanel();
+  const techBox = h("div.stack", { style: { marginTop: "10px" } }, h("div.row", scanBtn));
+  const tech = h("details.m-tech", h("summary", t("Technical details")), techBox);
+  // the sources panel asks the indexers: only when someone opens it
+  tech.addEventListener("toggle", async () => {
+    if (!tech.open || tech.dataset.loaded) return;
+    tech.dataset.loaded = "1";
+    try { const sp = await sourcesPanel(); techBox.append(sp.box); }
+    catch (e) { tech.dataset.loaded = ""; techBox.append(errorCard(e.message, { title: t("Couldn't load the sources") })); }
+  });
   const down = status?.transmission && status.transmission.enabled !== false && status.transmission.ok === false;
-  const noSources = tech.info.enabled.length && tech.info.enabled.every((n) => tech.info.health?.[n]?.ok === false);
-  fill(el, 
-    h("div.section", h("h2", t("Your library"))), stats,
+  fill(el,
+    active, recent,
+    h("div.section", h("h2", t("Your library")), stats),
     status?.subtitles?.enabled && status.subtitles.scan?.enabled ? scanSlot : null,
-    (noSources && !down) ? h("div.m-banner", "⚠️", h("div", t("Downloads are unavailable at the moment."))) : null,
-    h("div.section", h("div.m-gctl", seg, genreSel)), grid,
-    h("details.m-tech", h("summary", t("Technical details")),
-      h("div.stack", { style: { marginTop: "10px" } }, h("div.row", scanBtn), tech.box)));
+    down ? h("div.m-banner", "⚠️", h("div", t("Downloads are unavailable at the moment."))) : null,
+    h("div.m-gctl", seg, genreSel, sortSel), find, grid, tech);
   paintSeg();
+  loadRecent();
   await load();
 }
 

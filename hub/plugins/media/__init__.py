@@ -228,7 +228,12 @@ class MediaPlugin(Plugin):
         dirs = [("movies", lib.movies_dir), ("series", lib.series_dir)]
         unset = [n for n, d in dirs if not d]
         missing = [n for n, d in dirs if d and not os.path.isdir(d)]
-        if unset or missing:
+        if getattr(lib, "problem", None) and not (unset or missing):  # found by the last scan (e.g. NAS share dropped)
+            out.append({"id": "library", "level": "warning", "title": _("Media library not available"),
+                        "detail": lib.problem,
+                        "action": {"type": "settings",
+                                   "plugin": "storage" if "storage" in getattr(self.hub, "plugins", {}) else "media"}})
+        elif unset or missing:
             names = {"movies": _("movies"), "series": _("series")}
             detail = (_("{what} folder not found - is the NAS mounted?",
                         what=_(" and ").join(names[n] for n in missing)) if missing
@@ -305,6 +310,7 @@ class MediaPlugin(Plugin):
             web.get("/genres", self.r_genres),
             web.get("/genres/images", self.r_genre_images),
             web.get("/discover/genre", self.r_discover_genre),
+            web.get("/discover/section", self.r_discover_section),
             web.get("/details/{type}/{id}", self.r_details),
             web.get("/episodes/{type}/{id}/{season}", self.r_episodes),
             web.get("/releases/{type}/{id}", self.r_releases),
@@ -357,16 +363,33 @@ class MediaPlugin(Plugin):
         if not genre:
             return _json({"error": _("genre required")}, 400)
         try:
-            page = int(q.get("page", 1))
+            page = max(1, min(int(q.get("page", 1)), 500))
         except ValueError:
             page = 1
         res = await self.metadata.discover(t, genre, page, q.get("sort", "popular"), q.get("year", ""))
         self._flag(res["items"])
         return _json({"type": t, "genre": genre, **res})
 
+    async def r_discover_section(self, request):
+        q = request.query
+        try:
+            page = max(1, min(int(q.get("page", 1)), 500))
+        except ValueError:
+            page = 1
+        try:
+            res = await self.metadata.section_page(q.get("key", ""), page)
+        except KeyError:
+            return _json({"error": _("unknown list")}, 404)
+        self._flag(res["items"])
+        return _json(res)
+
     async def r_search(self, request):
         q = request.query.get("q", "").strip()
-        return _json(self._flag(await self.metadata.search(q)) if q else [])
+        try:
+            page = max(1, min(int(request.query.get("page", 1)), 500))
+        except ValueError:
+            page = 1
+        return _json(self._flag(await self.metadata.search(q, page)) if q else [])
 
     async def r_details(self, request):
         t, id_ = request.match_info["type"], request.match_info["id"]
@@ -476,6 +499,16 @@ class MediaPlugin(Plugin):
         genre = request.query.get("genre", "")
         everything = self.library.browse(kind)
         items = [i for i in everything if not genre or genre in i["genres"]]
+        needle = request.query.get("q", "").strip().lower()
+        if needle:
+            items = [i for i in items if needle in (i["title"] or "").lower()]
+        sort = request.query.get("sort", "recent")
+        if sort == "title":
+            items.sort(key=lambda i: (i["title"] or "").lower())
+        elif sort == "year":
+            items.sort(key=lambda i: i.get("year") or 0, reverse=True)
+        elif sort == "size":
+            items.sort(key=lambda i: i.get("size") or 0, reverse=True)
         return _json({"stats": self.library.stats(), "items": items,
                       "genres": await self._library_genres(kind, everything)})
 

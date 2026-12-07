@@ -176,3 +176,13 @@
   .m-cand > .stack { flex: 1 1 100% !important; }
   .m-cand > button { width: 100%; justify-content: center; }
 }
+
+/* navigation: counts on tabs, "See all" links, library filter */
+.m-tabcount { margin-left: 6px; padding: 0 6px; font-size: 11px; }
+.m-seeall { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; font-size: 13px; text-decoration: none; color: var(--accent, inherit); min-height: 44px; }
+.m-seeall svg { width: 16px; height: 16px; }
+.section:has(.m-seeall) { display: flex; align-items: center; gap: 8px; }
+.m-lfind { width: 100%; box-sizing: border-box; margin: 8px 0 12px; }
+.m-gctl { flex-wrap: wrap; }
+.tabs { overflow-x: auto; }
+.tabs button { white-space: nowrap; }

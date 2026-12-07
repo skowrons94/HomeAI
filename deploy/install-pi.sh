@@ -86,6 +86,12 @@ FSTAB="//$NAS_HOST/$NAS_SHARE $MOUNT cifs credentials=$CRED,uid=$USER_NAME,gid=$
 if ! grep -q " $MOUNT cifs" /etc/fstab; then
   echo "$FSTAB" | sudo tee -a /etc/fstab >/dev/null
 fi
+# A NAS reboot makes a few mount attempts fail in a row; systemd then marks the automount
+# "failed" (start-limit-hit) and never tries again, leaving an empty local directory where the
+# share was. Let the mount retry forever.
+UNIT=$(systemd-escape -p --suffix=mount "$MOUNT")
+sudo mkdir -p "/etc/systemd/system/$UNIT.d"
+printf '[Unit]\nStartLimitIntervalSec=0\n' | sudo tee "/etc/systemd/system/$UNIT.d/retry.conf" >/dev/null
 sudo systemctl daemon-reload
 sudo mount "$MOUNT" 2>/dev/null || true
 ls "$MOUNT" >/dev/null && echo "NAS mounted: $(ls "$MOUNT" | tr '\n' ' ')" \

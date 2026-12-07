@@ -263,6 +263,8 @@ export const fmt = {
     return d.toLocaleDateString(locale(), { weekday: weekday ? "short" : undefined, day: "numeric", month: "short",
                                             year: d.getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
   },
+  /** Weekday name from its number, 0 = Sunday ("lun"; long: "lunedì") */
+  weekday: (n, long = false) => new Date(2024, 0, 7 + n).toLocaleDateString(locale(), { weekday: long ? "long" : "short" }),
   time: (d) => (d instanceof Date ? d : new Date(typeof d === "number" ? d * 1000 : d))
     .toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" }),
   num: (v, digits = 0) => (+v).toLocaleString(locale(), { maximumFractionDigits: digits }),

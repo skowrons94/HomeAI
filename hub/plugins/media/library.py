@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from ...i18n import _
-from .files import (DL_SUB_EXT, SUB_EXT, VIDEO_EXT, check_file, delete_video_with_subs, hid,
+from .files import (DL_SUB_EXT, SUB_EXT, VIDEO_EXT, check_file, root_problem, delete_video_with_subs, hid,
                     inside, siblings_of, size_of)
 from .ranking import ARTICLES, normalize, parse
 
@@ -139,6 +139,7 @@ class Library:
                 pass
         self.last_scan = self.store.get("media.library.last_scan", 0)
         self.scanning = False
+        self.problem: str | None = None  # why the last scan was skipped
         self._load()
 
     def _load(self):
@@ -157,10 +158,15 @@ class Library:
         self.scanning = True
         t0 = time.time()
         try:
-            if not any(d and os.path.isdir(d) for d in (self.movies_dir, self.series_dir)):
-                log.warning("library folders not found (%s, %s): is the NAS mounted?",
-                            self.movies_dir, self.series_dir)
-                return self.stats()  # keep the previous index rather than wiping it
+            # a dropped NAS share leaves an empty mount point behind: keep the previous
+            # index rather than wiping it (and the series folders imports are matched to)
+            problems = await asyncio.to_thread(
+                lambda: [p for d in (self.movies_dir, self.series_dir) if d
+                         and (p := root_problem(d, self.store, write=False))])
+            self.problem = problems[0] if problems else None
+            if problems or not (self.movies_dir or self.series_dir):
+                log.warning("library scan skipped: %s", self.problem or "no library folders set")
+                return self.stats()
             movies = await asyncio.to_thread(scan_movies, self.movies_dir)
             shows, eps = await asyncio.to_thread(scan_series, self.series_dir)
         except OSError as err:

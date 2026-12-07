@@ -1,7 +1,7 @@
 // Heating: when the heating and the boiler ran, how much gas it used and what it cost (plugin: ariston).
 // Data: /api/p/ariston/{today,usage,sessions,summary}. Gas figures come from the boiler's own daily
 // counters (about an hour late), on/off times from the hub's polling (about 2 minutes).
-import { api, h, icon, store, bus, ensureCss, fmt, t, locale, errorCard, sheet, act, toast } from "../app.js";
+import { api, h, icon, store, bus, ensureCss, fmt, t, locale, errorCard, sheet, act, toast, callEntity, debounce } from "../app.js";
 
 const C_HEAT = "#ff7a45", C_DHW = "#33a4d8", C_OUT = "#30b85a", C_OTHER = "#9a9aa5";
 const num = (v, d = 1) => (v === null || v === undefined ? "–" : fmt.num(v, d));
@@ -18,19 +18,21 @@ const dayLabel = (d) => fmt.date(new Date(d + "T12:00:00"), { weekday: false });
 export default {
   async render(root) {
     ensureCss(`/static/pages/heating.css?v=${window.CASA_V}`);
-    let range = 30, metric = null, usage = null, sessions = null, today = null, summary = null;
+    let range = 30, metric = null, usage = null, sessions = null, today = null, summary = null, program = null;
+    let progTouched = 0; // last tap on a program stepper: don't redraw under the user's fingers
     const now = h("div.card.heat-now");
     const todayBox = h("div.card.heat-today");
     const chartBox = h("div.card.heat-chart");
     const totals = h("div.heat-totals");
     const tips = h("div");
+    const progBox = h("div");
     const logBox = h("div");
     const note = h("div");
 
     root.append(
       h("header.page", h("h1", t("Heating")), h("div.spacer"),
         h("button.icon", { title: t("Refresh"), onclick: load }, icon("refresh"))),
-      note, now, tips,
+      note, now, progBox, tips,
       h("div.section", h("h2", t("Today"))), todayBox,
       h("div.section", h("h2", t("Gas use")), h("div.spacer"), rangeSeg()), chartBox,
       h("div.section", h("h2", t("Totals"))), totals,
@@ -61,7 +63,85 @@ export default {
       drawAll();
     }
 
-    function drawAll() { drawNote(); drawNow(); drawTips(); drawToday(); drawChart(); drawTotals(); drawLog(); }
+    async function loadProgram(refresh = false) {
+      try { program = await api(`/api/p/ariston/program${refresh ? "?refresh=1" : ""}`); }
+      catch (e) { program = { error: e.message }; }
+      drawProgram();
+    }
+
+    // -- weekly program: when the time program uses comfort / economy, and the two temperatures --
+    function drawProgram() {
+      if (!program) return;
+      if (program.error) {
+        progBox.replaceChildren(h("div.heat-note", icon("alert"),
+          h("div", t("Couldn't read the weekly program ({err}).", { err: program.error }))));
+        return;
+      }
+      progBox.replaceChildren(...program.zones.map((zp) => programCard(zp)));
+    }
+
+    function programCard(zp) {
+      const e = store.entities.get(zp.entity);
+      const st = e?.state || {};
+      const a = e?.attrs || { min: zp.min ?? 10, max: zp.max ?? 30, step: zp.step ?? 0.5 };
+      const levels = { comfort: st.comfort_temperature ?? zp.levels[1], economy: st.economy_temperature ?? zp.levels[0] };
+      const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+      const nowD = new Date(), nowDay = nowD.getDay(), nowMin = nowD.getHours() * 60 + nowD.getMinutes();
+
+      const stepper = (level, label) => {
+        let v = levels[level];
+        const val = h("b", `${fmt.temp(v)} °C`);
+        const send = debounce(() => act(() => callEntity(zp.entity, `set_${level}`, { value: v })), 900);
+        const step = (d) => {
+          progTouched = Date.now();
+          v = Math.min(a.max, Math.max(a.min, Math.round(((v ?? a.min) + d * a.step) * 10) / 10));
+          val.textContent = `${fmt.temp(v)} °C`;
+          send();
+        };
+        return h(`div.heat-level.${level}`,
+          h("span.muted", label), h("div.heat-level-ctl",
+            h("button.icon", { title: t("Lower"), onclick: () => step(-1), disabled: !e?.available }, "−"), val,
+            h("button.icon", { title: t("Raise"), onclick: () => step(1), disabled: !e?.available }, "+")));
+      };
+
+      // Monday first; 0 = Sunday as the boiler numbers days
+      const rows = [1, 2, 3, 4, 5, 6, 0].map((d) => {
+        const plan = zp.plans.find((p) => p.days.includes(d));
+        const slices = plan?.slices || [];
+        const segs = slices.map((sl, i) => {
+          const end = i + 1 < slices.length ? slices[i + 1].from : 1440;
+          const lvl = sl.level === 1 ? "comfort" : "economy";
+          return h(`i.heat-pseg.${lvl}`, { style: { left: `${sl.from / 14.4}%`, width: `${(end - sl.from) / 14.4}%` },
+            title: `${hhmm(sl.from)}–${hhmm(end)} · ${lvl === "comfort" ? t("Comfort") : t("Economy")} ${fmt.temp(levels[lvl])} °C` });
+        });
+        const comfortSpans = slices.map((sl, i) => sl.level === 1 ? `${hhmm(sl.from)}–${hhmm(i + 1 < slices.length ? slices[i + 1].from : 1440)}` : null).filter(Boolean);
+        return h(`div.heat-prow${d === nowDay ? ".today" : ""}`,
+          h("span.heat-pday", fmt.weekday(d)),
+          h("div.heat-pbar", segs, d === nowDay ? h("b.heat-nowmark", { style: { left: `${nowMin / 14.4}%` } }) : null),
+          h("span.heat-pspans.muted", comfortSpans.join(", ") || t("economy all day")));
+      });
+
+      const modeTxt = zp.mode === "auto"
+        ? (st.program_level === "override" ? t("Time program, changed at the thermostat: {n} °C now", { n: fmt.temp(st.target_temperature) })
+          : st.program_level === "comfort" ? t("Time program: comfort now") : t("Time program: economy now"))
+        : zp.mode === "heat" ? t("Manual: the program is not running") : t("Heating off");
+      const modes = e?.attrs?.modes || [];
+      const seg = h("div.seg", [["auto", t("Program")], ["heat", t("Manual")], ["off", t("Off")]]
+        .filter(([m]) => modes.includes(m))
+        .map(([m, l]) => h(`button${st.mode === m ? ".active" : ""}`,
+          { disabled: !e?.available, onclick: (ev) => act(() => callEntity(zp.entity, "set_mode", { mode: m }), ev.currentTarget) }, l)));
+
+      return h("div.card.heat-prog",
+        h("div.heat-prog-head", h("div.stack", h("b", program.zones.length > 1 ? zp.name : t("Weekly program")),
+          h("span.muted.small", modeTxt)), h("div.spacer"), seg),
+        h("div.heat-levels", stepper("comfort", t("Comfort")), stepper("economy", t("Economy"))),
+        h("div.heat-pweek", rows,
+          h("div.heat-pticks", h("span"), h("div", [0, 6, 12, 18, 24].map((x) =>
+            h("span", { style: { left: `${x / 24 * 100}%` } }, String(x).padStart(2, "0")))))),
+        h("div.muted.small.heat-pnote", t("The times of the program are changed in the Ariston NET app; here you set the two temperatures it uses.")));
+    }
+
+    function drawAll() { drawNote(); drawNow(); drawProgram(); drawTips(); drawToday(); drawChart(); drawTotals(); drawLog(); }
 
     // -- status line ------------------------------------------------------------------------------
     function drawNote() {
@@ -270,7 +350,7 @@ export default {
     }
 
     const off = bus.addEventListener ? (() => {
-      const on = (e) => { if (e.detail?.id?.startsWith?.("ariston.")) { drawNow(); } };
+      const on = (e) => { if (e.detail?.id?.startsWith?.("ariston.")) { drawNow(); if (Date.now() - progTouched > 4000) drawProgram(); } };
       bus.addEventListener("entity", on);
       return () => bus.removeEventListener("entity", on);
     })() : () => {};
@@ -278,6 +358,7 @@ export default {
     const onResize = () => drawChart();
     window.addEventListener("resize", onResize);
 
+    loadProgram();
     await load();
     return () => { clearInterval(timer); off(); window.removeEventListener("resize", onResize); };
   },

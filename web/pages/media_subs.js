@@ -9,7 +9,7 @@ const FLAG = { it: "🇮🇹", en: "🇬🇧", fr: "🇫🇷", es: "🇪🇸", d
 const flag = (l) => FLAG[l] || (l ? l.toUpperCase() : "?");
 const LANGNAME = () => ({ it: t("Italian"), en: t("English"), es: t("Spanish"), fr: t("French"), de: t("German"), pt: t("Portuguese") });
 const loading = () => h("div.empty", h("div.spin"));
-const num = (n) => Number(n || 0).toLocaleString();
+const num = (n) => fmt.num(n || 0);
 
 const ORIGIN = () => ({ in_sync: t("in sync"), adapted: t("timing adjusted"), unverified: t("not verified"), found: t("found") });
 

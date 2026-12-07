@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 from .files import (SUB_EXT, VIDEO_EXT, check_deletable, delete_paths, delete_video_with_subs, inside,
-                    tree_size)
+                    root_problem, tree_size)
 from .ranking import absolute_episode, parse
 from .transmission import TransmissionError
 from ...i18n import _
@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS media_downloads (
     target TEXT, error TEXT, data TEXT);
 """
 ACTIVE = ("queued", "downloading", "paused", "completed", "seeding")
+
+
+class LibraryUnavailable(RuntimeError):
+    """The library folder can't take files now (NAS not mounted): wait, don't fail."""
 
 
 def safe_name(s: str) -> str:
@@ -114,6 +118,8 @@ class Downloads:
         self.ok: bool | None = None
         self.error: str | None = None
         self._importing: set[str] = set()
+        self._lib_warned = False
+        self._lib_retry_at = 0.0  # no import attempts before this while the library is unreachable
 
     # -- queries ---------------------------------------------------------------------
 
@@ -186,7 +192,11 @@ class Downloads:
         for h, row in rows.items():
             t = ts.get(h)
             if t is None:
-                if row["state"] in ("queued", "downloading"):
+                saved = self.store.get(f"media.import.{h}") if row["state"] == "completed" else None
+                if saved and h not in self._importing and time.time() >= self._lib_retry_at:  # moved out of Transmission, import pending
+                    self._importing.add(h)
+                    self.hub.spawn(self._import(h, saved), f"import {row['name']}")
+                elif row["state"] in ("queued", "downloading"):
                     self._update(h, state="removed", error="removed from Transmission")
                     changed = True
                 continue
@@ -198,14 +208,18 @@ class Downloads:
             done = t["percentDone"] >= 1 and t["leftUntilDone"] == 0 and t["metadataPercentComplete"] >= 1
             fields = {"progress": round(t["percentDone"], 4), "rate": t["rateDownload"],
                       "eta": t["eta"], "size": t["sizeWhenDone"] or row["size"],
-                      "error": t["errorString"] or None}
+                      }
+            if row["state"] in ("queued", "downloading", "paused"):  # keep an import's own error
+                fields["error"] = t["errorString"] or None
             if row["state"] in ("queued", "downloading"):
                 fields["state"] = "completed" if done else (
                     "downloading" if t["status"] != 0 else "paused")
             if any(row.get(k) != v for k, v in fields.items()):
                 self._update(h, **fields)
                 changed = True
-            if done and row["state"] in ("queued", "downloading", "paused") and h not in self._importing:
+            # "completed" too: an import that waited for the library, or one a restart interrupted
+            if done and row["state"] in ("queued", "downloading", "paused", "completed") \
+                    and h not in self._importing and time.time() >= self._lib_retry_at:
                 self._importing.add(h)
                 self.hub.spawn(self._import(h, t), f"import {row['name']}")
             if row["state"] == "seeding" and (t["uploadRatio"] >= self.seed_ratio or t["isFinished"]):
@@ -244,6 +258,17 @@ class Downloads:
             except Exception:
                 log.exception("subtitle hook failed")
             self.store.delete(f"media.import.{h}")
+            self._lib_warned = False
+        except LibraryUnavailable as err:
+            # the torrent is untouched; poll() tries again while the row stays "completed"
+            log.warning("import of %s waits: %s", row["name"] if row else h, err)
+            self._lib_retry_at = time.time() + 120
+            self._update(h, state="completed", error=_("waiting for the library: {err}", err=err))
+            if not self._lib_warned:
+                self._lib_warned = True
+                await self.hub.notify.send(_("Library not reachable"),
+                                           _("{err}. The download will be imported when it's back.", err=err),
+                                           tag="warning")
         except Exception as err:
             log.exception("import of %s failed", row["name"] if row else h)
             self._update(h, state="failed", error=_("import: {err}", err=err))
@@ -265,6 +290,10 @@ class Downloads:
             raise RuntimeError(_("no video file in the torrent"))
         if self.post_process == "none":
             return [os.path.join(base, f["name"]) for _i, f in videos]
+        root = self.movies_dir if row["type"] == "movie" else self.series_dir
+        problem = await asyncio.to_thread(root_problem, root, self.store)
+        if problem:
+            raise LibraryUnavailable(problem)
 
         plan: list[tuple[str, str]] = []  # (source, destination)
         if row["type"] == "movie":
@@ -486,7 +515,10 @@ class Downloads:
             t = ts[0] if ts else self.store.get(f"media.import.{h}")
             if not t:
                 raise ValueError(_("torrent no longer in Transmission"))
-            self._update(h, state="downloading")
+            if h in self._importing:
+                raise ValueError(_("already importing"))
+            self._importing.add(h)
+            self._update(h, state="completed", error=None)
             await self._import(h, t)
         else:
             raise ValueError(f"unknown action {action}")

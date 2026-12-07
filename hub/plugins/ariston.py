@@ -32,6 +32,7 @@ from pyhap.const import CATEGORY_THERMOSTAT
 
 from ..core import Entity, Plugin
 from ..heating import GAS_KWH_PER_M3, Heating
+from ..homekit import call_entity
 from ..i18n import _
 
 HK_OFF, HK_HEAT, HK_COOL, HK_AUTO = 0, 1, 2, 3
@@ -85,6 +86,8 @@ class AristonPlugin(Plugin):
         self.heat = Heating(hub.store, _num(config.get("gas_price"), 1.10),
                             _num(config.get("gas_kwh_per_m3"), GAS_KWH_PER_M3) or GAS_KWH_PER_M3)
         self.energy_interval = max(30, int(_num(config.get("energy_interval"), 45)))
+        self._program: dict | None = None
+        self._program_ts = 0.0
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -165,6 +168,9 @@ class AristonPlugin(Plugin):
                 actions={
                     "set_temperature": lambda value, z=z: self.set_zone_temp(z, value),
                     "set_mode": lambda mode, z=z: self.set_zone_mode(z, mode),
+                    # the two levels of the time program
+                    "set_comfort": lambda value, z=z: self.set_zone_level(z, "comfort", value),
+                    "set_economy": lambda value, z=z: self.set_zone_level(z, "economy", value),
                 },
             ))
             self.hub.homekit.add(eid, lambda d, eid=eid: AristonThermostat(d, self.hub, eid))
@@ -315,7 +321,43 @@ class AristonPlugin(Plugin):
     def routes(self):
         return [web.get("/today", self.r_today), web.get("/summary", self.r_summary),
                 web.get("/usage", self.r_usage), web.get("/sessions", self.r_sessions),
-                web.get("/tariffs", self.r_tariffs), web.put("/tariffs", self.r_tariffs_put)]
+                web.get("/tariffs", self.r_tariffs), web.put("/tariffs", self.r_tariffs_put),
+                web.get("/program", self.r_program)]
+
+    PROGRAM_TTL = 900  # the weekly program rarely changes; one cloud read per 15 min at most
+
+    async def r_program(self, request):
+        """The zones' weekly time program: per group of days, slices from minute ``from`` at
+        level 0 (economy) or 1 (comfort). Days are numbered 0 = Sunday ... 6 = Saturday
+        (checked on the user's boiler against its recorded heat requests)."""
+        dev = self.device
+        if dev is None:
+            raise web.HTTPServiceUnavailable(text=_("Ariston is offline"))
+        fresh = request.query.get("refresh") == "1"
+        if self._program is None or fresh or time.time() - self._program_ts > self.PROGRAM_TTL:
+            zones = []
+            async with self.lock:
+                for zl in self.layout.get("zones", []):
+                    z = zl["zone"]
+                    raw = await dev.api.async_get_thermostat_time_progs(dev.gateway, z, dev.umsys) or {}
+                    prog = raw.get(f"ChZn{z}") or {}
+                    zones.append({"zone": z, "plans": [
+                        {"days": sorted(p.get("days") or []),
+                         "slices": sorted(({"from": int(sl.get("from", 0)), "level": int(sl.get("temp", 0))}
+                                           for sl in p.get("slices") or []), key=lambda sl: sl["from"])}
+                        for p in prog.get("plans") or []]})
+            self._program, self._program_ts = {"zones": zones}, time.time()
+        out = {"zones": []}
+        for zp in self._program["zones"]:
+            e = self.hub.entities.get(f"ariston.zone{zp['zone']}")
+            st = e.state if e else {}
+            out["zones"].append({**zp, "entity": e.id if e else None, "name": e.name if e else "",
+                                 "mode": st.get("mode"), "level_now": st.get("program_level"),
+                                 "levels": [st.get("economy_temperature"), st.get("comfort_temperature")],
+                                 "min": e.attrs.get("min") if e else None, "max": e.attrs.get("max") if e else None,
+                                 "step": e.attrs.get("step") if e else None})
+        out["updated"] = self._program_ts
+        return web.json_response(out)
 
     async def r_tariffs(self, request):
         return web.json_response({"tariffs": self.heat.tariffs, "default": self.heat.tariff_on("1900-01-01")})
@@ -362,10 +404,22 @@ class AristonPlugin(Plugin):
                 mode = "auto"
             else:
                 mode = "heat"
+            comfort = _num(dev.get_comfort_temp_value(z), None)
+            economy = _num(dev.get_zone_economy_temp_value(z), None)
+            # ZoneDesiredTemp is the setpoint the zone works to now: the program's comfort or
+            # economy level, or a change made on the thermostat itself. ZoneComfortTemp is
+            # only the comfort level, so showing it hid both of those.
+            desired = _num(dev.get_target_temp_value(z), None)
+            target = desired if desired is not None and mode != "off" else comfort
+            level = None
+            if mode == "auto" and desired is not None:
+                level = ("comfort" if desired == comfort else "economy" if desired == economy
+                         else "override")
             self.hub.update(
                 f"ariston.zone{z}", available=True,
                 current_temperature=_num(dev.get_measured_temp_value(z), None),
-                target_temperature=_num(dev.get_comfort_temp_value(z), None),
+                target_temperature=target, comfort_temperature=comfort, economy_temperature=economy,
+                program_level=level,
                 mode=mode,
                 heating=mode != "off" and bool(dev.get_zone_heat_request_value(z)),
             )
@@ -395,9 +449,34 @@ class AristonPlugin(Plugin):
             self.log.info("%s%s ok", coro_fn.__name__, args)
 
     async def set_zone_temp(self, zone: int, value):
-        await self._write(self.device.async_set_comfort_temp, float(value), zone)
-        self.heat.note_change("target", float(value))
-        self.hub.update(f"ariston.zone{zone}", target_temperature=float(value))
+        """The setpoint now. Manual mode: the comfort temperature. Time program: the level
+        (comfort or economy) the program is in right now, as on the boiler's own display."""
+        e = self.hub.entities.get(f"ariston.zone{zone}")
+        st = e.state if e else {}
+        level = "economy" if st.get("mode") == "auto" and st.get("program_level") == "economy" else "comfort"
+        await self.set_zone_level(zone, level, value)
+
+    async def set_zone_level(self, zone: int, level: str, value):
+        from ariston.const import ThermostatProperties
+
+        value = float(value)
+        zl = next((z for z in self.layout.get("zones", []) if z["zone"] == zone), None)
+        if zl and not zl["min"] <= value <= zl["max"]:
+            raise ValueError(_("Temperature must be between {min} and {max} °C", min=zl["min"], max=zl["max"]))
+        if level == "comfort":
+            await self._write(self.device.async_set_comfort_temp, value, zone)
+        elif level == "economy":
+            await self._write(self.device.async_set_item_by_id,
+                              ThermostatProperties.ZONE_ECONOMY_TEMP, value, zone)
+        else:
+            raise ValueError(f"unknown level {level}")
+        self._program_ts = 0  # the program's levels changed
+        st = self.hub.entities[f"ariston.zone{zone}"].state
+        upd = {f"{level}_temperature": value}
+        if (st.get("mode") == "heat" and level == "comfort") or st.get("program_level") == level:
+            upd["target_temperature"] = value
+            self.heat.note_change("target", value)
+        self.hub.update(f"ariston.zone{zone}", **upd)
 
     async def set_zone_mode(self, zone: int, mode: str):
         from ariston.const import PlantMode, ZoneMode
@@ -490,12 +569,10 @@ class AristonThermostat(Accessory):
         self.c_cur_state.set_value(HK_HEAT if st.get("heating") else HK_OFF)
 
     def _set_temp(self, value):
-        self.driver.async_add_job(self.hub.call, self.entity_id, "set_temperature",
-                                  value=float(value))
+        call_entity(self.driver, self.hub, self.entity_id, "set_temperature", value=float(value))
 
     def _set_mode(self, value):
-        self.driver.async_add_job(self.hub.call, self.entity_id, "set_mode",
-                                  mode=HK_TO_MODE[value])
+        call_entity(self.driver, self.hub, self.entity_id, "set_mode", mode=HK_TO_MODE[value])
 
 
 PLUGIN = AristonPlugin

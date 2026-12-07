@@ -408,5 +408,21 @@
   "Claude is busy (rate limit): try again later": "Claude è occupato (limite di richieste): riprova più tardi",
   "Claude answered with an error ({code})": "Claude ha risposto con un errore ({code})",
   "Claude is not reachable": "Claude non è raggiungibile",
-  "Claude declined to translate this subtitle": "Claude ha rifiutato di tradurre questo sottotitolo"
+  "Claude declined to translate this subtitle": "Claude ha rifiutato di tradurre questo sottotitolo",
+  "Couldn't load this page": "Impossibile caricare questa pagina",
+  "Couldn't load more": "Impossibile caricare altro",
+  "Couldn't load the episodes": "Impossibile caricare gli episodi",
+  "Couldn't load your list": "Impossibile caricare la tua lista",
+  "Filter this list…": "Filtra questa lista…",
+  "Couldn't load the library": "Impossibile caricare la libreria",
+  "Couldn't load the sources": "Impossibile caricare le fonti",
+  "unknown list": "elenco sconosciuto",
+  "folder not set": "cartella non impostata",
+  "{path} is not reachable ({err}) - is the NAS mounted?": "{path} non è raggiungibile ({err}) - il NAS è montato?",
+  "{path} is empty and not on its usual disk - is the NAS mounted?": "{path} è vuota e non è sul solito disco - il NAS è montato?",
+  "{path} is not writable - is the NAS mounted?": "{path} non è scrivibile - il NAS è montato?",
+  "waiting for the library: {err}": "in attesa della libreria: {err}",
+  "Library not reachable": "Libreria non raggiungibile",
+  "{err}. The download will be imported when it's back.": "{err}. Il download verrà importato quando tornerà disponibile.",
+  "already importing": "importazione già in corso"
 }
