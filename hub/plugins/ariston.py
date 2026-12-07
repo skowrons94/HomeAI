@@ -59,6 +59,8 @@ class AristonPlugin(Plugin):
         {"key": "poll_interval", "label": "Poll interval", "type": "number", "default": 120, "min": 60, "unit": "s", "advanced": True},
         {"key": "expose_hot_water", "label": "Expose hot water", "type": "bool", "default": True, "help": "Show domestic hot water as a thermostat"},
         {"key": "hot_water_name", "label": "Hot water name", "type": "text", "default": "Hot Water", "advanced": True},
+        {"key": "expose_program_levels", "label": "Program temperatures in Apple Home", "type": "bool", "default": True,
+         "help": "Adds a Comfort and an Economy thermostat per zone, to set the two temperatures of the time program from the Home app"},
         {"key": "room", "label": "Room", "type": "text"},
         {"key": "gas_price", "label": "Gas price", "type": "number", "default": 1.10, "min": 0, "step": 0.01,
          "unit": "€/Smc", "help": "Your tariff per standard cubic metre of gas, used for the cost estimates in Heating"},
@@ -174,6 +176,10 @@ class AristonPlugin(Plugin):
                 },
             ))
             self.hub.homekit.add(eid, lambda d, eid=eid: AristonThermostat(d, self.hub, eid))
+            if self.config.get("expose_program_levels", True):
+                for level in ("comfort", "economy"):
+                    self.hub.homekit.add(f"{eid}.{level}", lambda d, eid=eid, level=level:
+                                         AristonLevelThermostat(d, self.hub, eid, level))
 
         dhw = self.layout.get("dhw")
         if dhw and self.config.get("expose_hot_water", True):
@@ -573,6 +579,53 @@ class AristonThermostat(Accessory):
 
     def _set_mode(self, value):
         call_entity(self.driver, self.hub, self.entity_id, "set_mode", mode=HK_TO_MODE[value])
+
+
+
+class AristonLevelThermostat(Accessory):
+    """One level (comfort / economy) of a zone's time program as a heat-only HomeKit
+    thermostat: its target is that level's temperature, its current temperature the
+    room's. Lets the Home app (and its automations) change the program's temperatures."""
+
+    category = CATEGORY_THERMOSTAT
+    LABELS = {"comfort": "Comfort", "economy": "Economy"}
+
+    def __init__(self, driver, hub, entity_id: str, level: str):
+        self.hub, self.entity_id, self.level = hub, entity_id, level
+        e = hub.entities[entity_id]
+        name = f"{e.name} {_(self.LABELS[level])}"
+        super().__init__(driver, name)
+        suffix = entity_id.split(".")[1].replace("zone", "z")
+        self.set_info_service(manufacturer="Ariston", model="Ariston NET program level",
+                              serial_number=f"{hub.plugins['ariston'].layout.get('gateway')}-{suffix}-{level}")
+        svc = self.add_preload_service("Thermostat", chars=["Name"])
+        svc.configure_char("Name", value=name)
+        self.c_cur_state = svc.configure_char("CurrentHeatingCoolingState", valid_values={"Off": 0, "Heat": 1})
+        svc.get_characteristic("TargetHeatingCoolingState").value = HK_HEAT
+        svc.configure_char("TargetHeatingCoolingState", valid_values={"Heat": HK_HEAT})
+        self.c_cur_temp = svc.configure_char("CurrentTemperature", properties={"minValue": -20, "maxValue": 60})
+        self.c_tgt_temp = svc.configure_char(
+            "TargetTemperature", properties={"minValue": e.attrs["min"], "maxValue": e.attrs["max"],
+                                             "minStep": e.attrs["step"]},
+            setter_callback=self._set_temp)
+        svc.configure_char("TemperatureDisplayUnits", value=0)
+        hub.listeners.append(lambda ent: ent.id == entity_id and self.sync(ent))
+        self.sync(e)
+
+    def sync(self, e):
+        st = e.state
+        if st.get("current_temperature") is not None:
+            self.c_cur_temp.set_value(st["current_temperature"])
+        v = st.get(f"{self.level}_temperature")
+        if v is not None:
+            p = self.c_tgt_temp.properties
+            self.c_tgt_temp.set_value(min(max(v, p["minValue"]), p["maxValue"]))
+        # "heating" while this level is the one the program is in and the zone asks for heat
+        active = st.get("mode") == "auto" and st.get("program_level") == self.level
+        self.c_cur_state.set_value(HK_HEAT if active and st.get("heating") else HK_OFF)
+
+    def _set_temp(self, value):
+        call_entity(self.driver, self.hub, self.entity_id, f"set_{self.level}", value=float(value))
 
 
 PLUGIN = AristonPlugin

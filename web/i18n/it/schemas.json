@@ -235,5 +235,7 @@
   "Pay as you go; a film costs a few cents with the default model.": "A consumo; un film costa pochi centesimi con il modello predefinito.",
   "Model used to translate subtitles.": "Modello usato per tradurre i sottotitoli.",
   "Get a DeepL API key": "Ottieni una chiave API DeepL",
-  "Get an Anthropic API key": "Ottieni una chiave API Anthropic"
+  "Get an Anthropic API key": "Ottieni una chiave API Anthropic",
+  "Program temperatures in Apple Home": "Temperature del programma in Casa di Apple",
+  "Adds a Comfort and an Economy thermostat per zone, to set the two temperatures of the time program from the Home app": "Aggiunge un termostato Comfort e uno Economy per zona, per impostare dall'app Casa le due temperature del programma orario"
 }
