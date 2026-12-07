@@ -15,6 +15,7 @@ import asyncio
 import io
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Callable
 
@@ -54,7 +55,14 @@ class HomeKit:
             used = set(self.aids.values())
             # HAP-python skips 7 (iOS bug, issue #61); keep doing the same
             self.aids[uid] = next(a for a in range(2, 10_000) if a not in used and a != 7)
-            self.aids_file.write_text(json.dumps(self.aids, indent=2))
+            # atomic: a power cut mid-write must not leave a broken file (hub won't start)
+            # or lose it (every accessory gets a new id: Home rooms/automations scrambled)
+            tmp = self.aids_file.with_suffix(".json.tmp")
+            with open(tmp, "w") as f:
+                f.write(json.dumps(self.aids, indent=2))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.aids_file)
         return self.aids[uid]
 
     def add(self, uid: str, factory: Factory) -> None:
@@ -88,8 +96,10 @@ class HomeKit:
             self._detach([uid])
 
     def remove_owned(self, plugin: str) -> None:
-        """Take a disabled plugin's accessories off the bridge. Their AIDs stay
-        reserved, so re-enabling the plugin restores rooms and automations."""
+        """Take a disabled plugin's accessories off the bridge. Their AIDs stay reserved, so
+        re-enabling brings them back with the same ids - but iOS deletes an accessory that
+        leaves the bridge together with its room and automations, so those must be set up
+        again in the Home app (the Settings page warns before turning such a plugin off)."""
         uids = [u for u, owner in self.owners.items() if owner == plugin]
         if uids:
             self._detach(uids)

@@ -22,7 +22,10 @@ log = logging.getLogger("hub.push")
 
 SUBS = "push.subscriptions"
 VAPID = "push.vapid"
-CONTACT = "https://github.com/skowrons94/HomeAI"  # push services want a contact (Apple rejects localhost)
+# Push services want a contact (Apple rejects localhost). py_vapid accepts only "mailto:x@y" or a
+# bare "https://host" - a URL with a path fails its check and *every* push failed with
+# "Missing 'sub' from claims" (2026-11/12 on the Pi).
+CONTACT = "https://github.com"
 
 
 def _b64(b: bytes) -> str:

@@ -191,7 +191,8 @@ export default {
     body.addEventListener("pointerdown", () => { touchedUntil = Date.now() + 2500; });
     const redraw = () => {
       clearTimeout(pending);
-      const wait = touchedUntil - Date.now();
+      const typing = body.contains(document.activeElement) && document.activeElement.matches?.("input, textarea, select");
+      const wait = typing ? 1000 : touchedUntil - Date.now();
       pending = setTimeout(wait > 0 ? redraw : draw, wait > 0 ? wait : 250);
     };
 
@@ -220,7 +221,7 @@ export default {
       tiles.set(e.id, fresh);
       summary.replaceChildren(...summaryChips());
     };
-    const onState = () => draw();
+    const onState = () => (view() === "simple" ? redraw() : draw());   // simple: never under someone typing/touching
     bus.addEventListener("entity", onEntity);
     bus.addEventListener("state", onState);
     bus.addEventListener("entity_removed", onState);
@@ -510,8 +511,14 @@ function tile(e) {
   el.append(h("button.icon.ghost.more", { title: t("Edit"), onclick: (ev) => { ev.stopPropagation(); editEntity(e); } },
               icon("more")));
   // don't re-render a tile while the user drags one of its sliders
-  el.addEventListener("pointerdown", (ev) => { if (ev.target.type === "range") el.dataset.busy = "1"; });
-  el.addEventListener("pointerup", () => setTimeout(() => delete el.dataset.busy, 1500));
+  el.addEventListener("pointerdown", (ev) => {
+    if (ev.target.type !== "range") return;
+    el.dataset.busy = "1";
+    // release may happen outside the tile: listen on the window so the tile never stays frozen
+    const end = () => { window.removeEventListener("pointerup", end); window.removeEventListener("pointercancel", end);
+                        setTimeout(() => delete el.dataset.busy, 1500); };
+    window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
+  });
   return el;
 }
 
@@ -653,9 +660,10 @@ function lightSheet(e) {
   body.append(
     h("div.row", preview, h("div.spacer"),
       h("button", { onclick: async (ev) => {
+        const btn = ev.currentTarget;   // null once the handler has awaited
         st.on = !st.on; paint();
-        await act(() => callEntity(e.id, st.on ? "turn_on" : "turn_off"), ev.currentTarget);
-        ev.currentTarget.textContent = st.on ? t("Turn off") : t("Turn on");
+        await act(() => callEntity(e.id, st.on ? "turn_on" : "turn_off"), btn);
+        btn.textContent = st.on ? t("Turn off") : t("Turn on");
       } }, st.on ? t("Turn off") : t("Turn on"))),
     st.brightness !== undefined && slider(t("Brightness"), { min: 1, max: 100, value: st.brightness ?? 100 },
       (v) => { st.brightness = v; st.on = true; paint(); send({ brightness: v }); }),
@@ -805,17 +813,20 @@ function editEntity(e) {
 async function sensorDetail(e) {
   const body = h("div.stack");
   const s = sheet(e.name, body, { wide: true });
-  let hours = 24;
+  let hours = 24, drawSeq = 0;
   const draw = async () => {
     const keys = sensorKeys(e);
-    const charts = await Promise.all(keys.map(async (k) => {
+    const my = ++drawSeq;
+    let charts;
+    try { charts = await Promise.all(keys.map(async (k) => {
       const pts = await api(`history/${encodeURIComponent(e.id)}?key=${k}&hours=${hours}`);
       const c = h("canvas", { style: { width: "100%", height: "160px" } });
       requestAnimationFrame(() => drawChart(c, pts, colorOf(k), unitOf(e, k)));
       return h("div.card", h("div.row", h("h3", labelOf(k)),
         h("span.muted.small", `${fmtNum(e.state[k])} ${unitOf(e, k)}`), h("div.spacer"),
         h("a.small", { href: `#/history/${encodeURIComponent(e.id)}:${k}`, onclick: () => s.close() }, t("Open in History"))), c);
-    }));
+    })); } catch (err) { toast(err.message, true); return; }
+    if (my !== drawSeq) return;   // an older range answering after a newer tap
     body.replaceChildren(
       h("div.seg", [24, 168, 720].map((hr) => h(`button${hr === hours ? ".active" : ""}`,
         { onclick: () => { hours = hr; draw(); } }, hr === 24 ? t("24 h") : hr === 168 ? t("7 days") : t("30 days")))),
@@ -862,8 +873,8 @@ function drawChart(canvas, pts, color, unit, spark = false) {
   if (spark) return;
   const muted = getComputedStyle(document.body).getPropertyValue("--muted");
   ctx.fillStyle = muted; ctx.font = "11px -apple-system, sans-serif";
-  ctx.fillText(`${y1.toFixed(1)}${unit}`, 0, padT + 9);
-  ctx.fillText(`${y0.toFixed(1)}${unit}`, 0, hgt - padB);
+  ctx.fillText(`${fmt.num(y1, 1)}${unit}`, 0, padT + 9);
+  ctx.fillText(`${fmt.num(y0, 1)}${unit}`, 0, hgt - padB);
   const span = x1 - x0;
   for (let i = 0; i <= 4; i++) {
     const tx = x0 + span * i / 4, d = new Date(tx * 1000);

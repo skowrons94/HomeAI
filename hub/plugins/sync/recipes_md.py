@@ -154,7 +154,7 @@ def parse(text: str) -> dict:
         try:
             v = float(meta[k])
             return int(v) if v == int(v) else v
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, OverflowError):
             return None
 
     tags_raw = meta.get("tags", "").strip()

@@ -92,7 +92,7 @@ class Subsonic:
                 if r.status >= 400:
                     raise SubsonicError(_("Navidrome answered HTTP {code}", code=r.status))
                 data = await r.json(content_type=None)
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
             raise SubsonicError(_("Navidrome not reachable at {url}", url=self.base)) from err
         except ValueError as err:
             raise SubsonicError(_("Navidrome sent an unexpected answer")) from err

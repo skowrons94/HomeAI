@@ -115,6 +115,8 @@ class TorznabProvider(Provider):
                     raise ProviderError("error", "HTTP %d (check the API key)" % resp.status)
                 if resp.status >= 400:
                     raise ProviderError("unavailable", "HTTP %d" % resp.status)
+                if (getattr(resp, "content_length", None) or 0) > MAX_BODY:  # don't pull a huge answer into a Pi's memory
+                    raise ProviderError("malformed", "the answer is too large")
                 text = await resp.text(errors="replace")
                 if len(text) > MAX_BODY:
                     raise ProviderError("malformed", "the answer is too large")

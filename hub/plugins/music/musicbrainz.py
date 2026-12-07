@@ -190,6 +190,10 @@ class MusicBrainz:
             raise MetaError(_("MusicBrainz did not answer")) from err
         except aiohttp.ClientError as err:
             raise MetaError(_("MusicBrainz is not reachable")) from err
+        except ValueError as err:
+            raise MetaError(_("MusicBrainz sent an unexpected answer")) from err
+        if not isinstance(data, dict):
+            raise MetaError(_("MusicBrainz sent an unexpected answer"))
         self.store.set(key, {"ts": time.time(), "data": data})
         return data
 

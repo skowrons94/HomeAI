@@ -157,9 +157,11 @@ function restartHub(btn) {
   return act(async () => {
     await api("restart", { body: {} }).catch(() => {});
     toast(t("Restarting…"));
-    for (;;) {
+    // the old process may still answer for a moment: wait until it has gone down, then up again
+    let down = false;
+    for (let i = 0; ; i++) {
       await new Promise((r) => setTimeout(r, 1000));
-      try { const r = await fetch("/api/state"); if (r.ok || r.status === 401) break; } catch {}
+      try { const r = await fetch("/api/state"); if ((r.ok || r.status === 401) && (down || i >= 8)) break; } catch { down = true; }
     }
     location.reload();
   }, btn);
@@ -205,8 +207,9 @@ export default {
           h("div.section", h("h2", t("Hidden devices"))),
           h("div.list", hidden.map((e) => h("div.item", h("span.ellipsis", e.name), h("span.muted.small", e.plugin), h("div.spacer"),
             h("button", { onclick: async (ev) => {
-              await act(() => api(`entities/${encodeURIComponent(e.id)}`, { method: "PATCH", body: { hidden: false } }), ev.currentTarget);
-              ev.currentTarget.closest(".item").remove();
+              const btn = ev.currentTarget, rowEl = btn.closest(".item");   // currentTarget is null after an await
+              const ok = await act(async () => { await api(`entities/${encodeURIComponent(e.id)}`, { method: "PATCH", body: { hidden: false } }); return true; }, btn);
+              if (ok) rowEl.remove();
             } }, t("Show"))))),
         ] : []));
       }
@@ -221,6 +224,10 @@ export default {
 function integrationRow(p, reload) {
   const sw = switchEl(p.enabled, () => {});
   sw.input.onchange = async () => {
+    if (!sw.input.checked && p.homekit && !confirm(t("Turning {name} off removes its {n} accessories from the Apple Home app, with their rooms and automations. Turning it on again adds them back, but rooms and automations must be set up again. Continue?", { name: t(p.title), n: p.homekit }))) {
+      sw.input.checked = true;
+      return;
+    }
     sw.input.disabled = true;
     try {
       const r = await api(`settings/plugins/${p.name}`, { method: "PUT", body: { enabled: sw.input.checked } });
@@ -254,7 +261,8 @@ export async function pluginSheet(p, reload) {
     form?.el,
     form && h("button.primary.lg", { onclick: (e) => act(async () => {
       const r = await api(`settings/plugins/${p.name}`, { method: "PUT", body: { values: form.values() } });
-      if (r.error) toast(r.error, true); else toast(t("Saved"));
+      if (r.error) { toast(r.error, true); return; }   // keep the sheet open: the input is not lost
+      toast(t("Saved"));
       s.close(); reload?.(); refreshState().catch(() => {});
     }, e.currentTarget) }, t("Save")),
     custom,

@@ -47,19 +47,24 @@ export default {
     }
 
     async function loadUsage() {
-      try { usage = await api(`/api/p/ariston/usage?days=${range}`); } catch (e) { usage = { error: e.message }; }
+      const r = range;
+      let u;
+      try { u = await api(`/api/p/ariston/usage?days=${r}`); } catch (e) { u = { error: e.message }; }
+      if (r !== range) return;   // a newer range was picked meanwhile
+      usage = u;
       drawChart();
     }
 
     async function load() {
+      const r0 = range;
       const [a, b, c, d] = await Promise.allSettled([
-        api("/api/p/ariston/today"), api(`/api/p/ariston/usage?days=${range}`),
+        api("/api/p/ariston/today"), api(`/api/p/ariston/usage?days=${r0}`),
         api("/api/p/ariston/sessions?days=4"), api("/api/p/ariston/summary")]);
       if (a.status === "rejected" && d.status === "rejected") {
         root.replaceChildren(errorCard(a.reason?.message, { title: t("Heating data unavailable"), retry: () => location.reload() }));
         return;
       }
-      today = a.value || today; usage = b.value || usage; sessions = c.value || sessions; summary = d.value || summary;
+      today = a.value || today; usage = r0 === range ? b.value || usage : usage; sessions = c.value || sessions; summary = d.value || summary;
       drawAll();
     }
 
@@ -141,7 +146,7 @@ export default {
         h("div.muted.small.heat-pnote", t("The times of the program are changed in the Ariston NET app; here you set the two temperatures it uses.")));
     }
 
-    function drawAll() { drawNote(); drawNow(); drawProgram(); drawTips(); drawToday(); drawChart(); drawTotals(); drawLog(); }
+    function drawAll() { drawNote(); drawNow(); if (Date.now() - progTouched > 4000) drawProgram(); drawTips(); drawToday(); drawChart(); drawTotals(); drawLog(); }
 
     // -- status line ------------------------------------------------------------------------------
     function drawNote() {
@@ -358,9 +363,10 @@ export default {
     const onResize = () => drawChart();
     window.addEventListener("resize", onResize);
 
+    const stop = () => { clearInterval(timer); off(); window.removeEventListener("resize", onResize); };
     loadProgram();
-    await load();
-    return () => { clearInterval(timer); off(); window.removeEventListener("resize", onResize); };
+    try { await load(); } catch (e) { stop(); throw e; }
+    return stop;
   },
 };
 

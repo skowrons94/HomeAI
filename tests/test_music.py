@@ -1472,6 +1472,78 @@ def test_cover_is_read_whole():
     asyncio.run(go())
 
 
+def test_subsonic_timeout_is_a_subsonic_error():
+    class Slow:
+        def get(self, *a, **k):
+            raise asyncio.TimeoutError()
+    nav = S.Subsonic("http://x:1", "u", "p", Slow())
+    try:
+        asyncio.run(nav.ping())
+    except S.SubsonicError:
+        pass
+    else:
+        raise AssertionError("timeout must become SubsonicError")
+
+
+def test_musicbrainz_bad_json_is_a_meta_error():
+    class Store:
+        def get(self, k, d=None):
+            return d
+
+        def set(self, k, v):
+            raise AssertionError("must not cache garbage")
+
+    class Resp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def json(self, content_type=None):
+            raise ValueError("not json")
+
+    class Sess:
+        def get(self, *a, **k):
+            return Resp()
+    with tempfile.TemporaryDirectory() as d:
+        mb = MB.MusicBrainz(Store(), Sess(), Path(d), MB.Limiter(0))
+        try:
+            asyncio.run(mb.search_artists("x"))
+        except MB.MetaError:
+            pass
+        else:
+            raise AssertionError("expected MetaError")
+
+
+def test_locate_stops_walking_after_max_walk():
+    from hub.plugins.music import libfiles
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for i in range(30):
+            sub = root / ("dir%02d" % i)
+            sub.mkdir()
+            (sub / "a.flac").write_bytes(b"x" * 10)
+        old = libfiles.MAX_WALK
+        libfiles.MAX_WALK = 5
+        visited = []
+        real = libfiles.os.walk
+
+        def spy(base):
+            for item in real(base):
+                visited.append(item[0])
+                yield item
+        libfiles.os.walk = spy
+        try:
+            libfiles.locate(root, {"size": 99, "suffix": "flac", "artist": ""})
+        finally:
+            libfiles.os.walk = real
+            libfiles.MAX_WALK = old
+        assert len(visited) <= 8, len(visited)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

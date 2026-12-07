@@ -56,8 +56,9 @@ async function restartHub() {
   foot.replaceChildren();
   await api("restart", { body: {} }).catch(() => {});
   await sleep(1500);
+  let down = false;   // the old process may still answer: wait for it to go down first
   for (let i = 0; i < 90; i++) {
-    try { const r = await fetch("/api/state"); if (r.ok || r.status === 401) break; } catch {}
+    try { const r = await fetch("/api/state"); if ((r.ok || r.status === 401) && (down || i >= 8)) break; } catch { down = true; }
     await sleep(1000);
   }
   try { sessionStorage.removeItem(KEY); } catch {}
@@ -317,7 +318,10 @@ export default {
       await reloadSettings();
       devices = await api("/api/p/network/devices").catch(() => []);
       if (!Array.isArray(devices)) devices = [];
-    } catch (e) { body.replaceChildren(h("div.chip.bad", e.message)); return; }
+    } catch (e) {
+      body.replaceChildren(h("div.chip.bad", e.message));
+      return () => { alive = false; document.body.classList.remove("welcome-mode"); };
+    }
     if (!STEPS.includes(S.step)) S.step = "welcome";
     draw();
     return () => { alive = false; document.body.classList.remove("welcome-mode"); };

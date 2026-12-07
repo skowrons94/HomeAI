@@ -85,7 +85,11 @@ class HisensePlugin(Plugin):
             actions=actions,
         ))
         if self.config.get("certfile"):
-            await asyncio.to_thread(self._mqtt_connect)
+            try:  # bad certificate path / missing paho must not take down WoL and status
+                await asyncio.to_thread(self._mqtt_connect)
+            except Exception as err:
+                self.error = f"MQTT: {err}"
+                self.log.warning("TV MQTT setup failed: %s", err)
         self.hub.every(15, self.refresh, "hisense poll", initial_delay=0)
 
     async def stop(self):

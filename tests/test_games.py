@@ -2073,6 +2073,42 @@ def test_old_agent_keeps_copy_only_and_auto_install_gates_installers():
         asyncio.run(go())
 
 
+def test_agent_download_with_complete_part_file_is_not_refetched():
+    with tempfile.TemporaryDirectory() as d:
+        a = A.Agent(TOKEN, Path(d, "g"), Path(d, "r"), Path(d, "s"), Path(d, "data"))
+        target = Path(d, "g", "x", "game.exe")
+        target.parent.mkdir(parents=True)
+        part = target.with_name(target.name + ".part")
+        part.write_bytes(b"12345")
+        real = A.urllib.request.urlopen
+
+        def boom(*args, **kw):
+            raise AssertionError("a complete .part must be renamed, not requested again")
+        A.urllib.request.urlopen = boom
+        try:
+            a._download({"base": "http://h", "id": "g", "exp": 1, "sig": "s", "_total": 5}, "game.exe", 5, target, [0])
+        finally:
+            A.urllib.request.urlopen = real
+        assert target.read_bytes() == b"12345" and not part.exists()
+
+
+def test_oversized_game_is_a_problem_not_a_cut_list():
+    """A game folder over MAX_FILES used to be listed with a silently truncated file list,
+    so the Deck installed an incomplete game."""
+    with tempfile.TemporaryDirectory() as d:
+        g = Path(d) / "pc" / "Huge"
+        g.mkdir(parents=True)
+        (g / "Huge.exe").write_bytes(b"x")
+        for i in range(5):
+            (g / f"f{i}.dat").write_bytes(b"x")
+        old, library.MAX_FILES = library.MAX_FILES, 3
+        try:
+            games, problems = library.scan(d)
+        finally:
+            library.MAX_FILES = old
+        assert games == [] and problems[0]["path"] == "Huge" and "more than 3 files" in problems[0]["reason"]
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

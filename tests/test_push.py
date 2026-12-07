@@ -26,6 +26,15 @@ def test_key_is_stable_and_valid():
     assert k == p.public_key() and len(P.base64.urlsafe_b64decode(k + "==")) == 65
 
 
+def test_vapid_claims_sign():
+    """The JWT must actually sign: py_vapid rejects a contact URL with a path."""
+    from py_vapid import Vapid
+    p = make()
+    v = Vapid.from_pem(p._vapid()["private_pem"].encode())
+    hdr = v.sign({"sub": P.CONTACT, "aud": "https://web.push.apple.com"})
+    assert hdr["Authorization"].startswith("vapid ")
+
+
 def test_subscribe_validates_and_dedupes():
     p = make()
     p.subscribe(SUB, "Kuba", "Safari")

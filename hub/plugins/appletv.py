@@ -134,7 +134,7 @@ class AppleTVPlugin(Plugin):
             self.log.info("connected to %s (%s)", conf.name, conf.address)
             self.hub.entities[self.eid].attrs["model"] = str(conf.device_info.model)
 
-            self.atv.listener = _DeviceListener(self)
+            self.atv.listener = _DeviceListener(self, self.atv)
             self.atv.push_updater.listener = _PushListener(self)
             self.atv.push_updater.start()
             try:
@@ -210,10 +210,18 @@ class AppleTVPlugin(Plugin):
             except Exception:
                 pass
 
-    def _connection_lost(self):
+    def _connection_lost(self, atv=None):
+        if atv is not None and atv is not self.atv:
+            return  # a late callback of an old connection must not drop the new one
         self.log.info("connection to Apple TV lost; will reconnect")
-        self.atv = None
+        old, self.atv = self.atv, None
         self.hub.update(self.eid, available=False)
+        if old is not None:  # release its sockets and push-updater task
+            try:
+                old.push_updater.stop()
+                old.close()
+            except Exception:
+                pass
 
     # -- state ----------------------------------------------------------------------------
 
@@ -315,7 +323,7 @@ class AppleTVPlugin(Plugin):
         from pyatv.const import OperatingSystem, PairingRequirement, Protocol
 
         body = await request.json() if request.can_read_body else {}
-        step, value = body.get("step"), (body.get("value") or "").strip()
+        step, value = body.get("step"), str(body.get("value") or "").strip()
 
         def reply(message, step=None, input=None, done=False, error=None, choices=None):
             return web.json_response({"message": message, "step": step, "input": input,
@@ -353,12 +361,15 @@ class AppleTVPlugin(Plugin):
 
         if step and step.startswith("pin:") and self._pairing is not None:
             proto = step[4:]
+            ok = False
             try:
                 self._pairing.pin(int(value))
                 await self._pairing.finish()
                 ok = self._pairing.has_paired
                 if ok:
                     self.creds[proto] = self._pairing.service.credentials
+            except Exception as err:  # empty / non-numeric PIN, pairing refused
+                self.log.info("pairing %s failed: %s", proto, err)
             finally:
                 await self._pairing.close()
                 self._pairing = None
@@ -398,14 +409,15 @@ class _PushListener:
 
 
 class _DeviceListener:
-    def __init__(self, plugin: AppleTVPlugin):
+    def __init__(self, plugin: AppleTVPlugin, atv=None):
         self.p = plugin
+        self.atv = atv
 
     def connection_lost(self, exception):
-        self.p._connection_lost()
+        self.p._connection_lost(self.atv)
 
     def connection_closed(self):
-        self.p._connection_lost()
+        self.p._connection_lost(self.atv)
 
 
 class _PowerListener:

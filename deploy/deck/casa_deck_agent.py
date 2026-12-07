@@ -790,6 +790,9 @@ class Agent:
             if have > size:
                 part.unlink()
                 have = 0
+            if have == size and part.exists():        # complete but not renamed yet: a Range past the end would be refused (416)
+                os.replace(part, target)
+                return
             try:
                 req = urllib.request.Request(url, headers={"Range": "bytes=%d-" % have} if have else {})
                 with urllib.request.urlopen(req, timeout=30) as r:

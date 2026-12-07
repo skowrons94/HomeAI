@@ -259,6 +259,21 @@ def tz_search(body, status=200, **kw):
     return out, seen
 
 
+def test_torznab_refuses_huge_answer_before_reading():
+    class Big(TextResp):
+        content_length = 500 * 1024 * 1024
+
+        async def text(self, errors=None):
+            raise AssertionError("body must not be read")
+    prov = TorznabProvider("tz1", "My JK", "http://jk/api", "")
+    try:
+        asyncio.run(prov.search(Sess(Big(200, text="")), "q", 1, 10, 5))
+    except ProviderError as err:
+        assert err.kind == "malformed"
+    else:
+        raise AssertionError
+
+
 def test_torznab_parsing():
     out, seen = tz_search(TZ)
     assert seen["params"] == {"t": "search", "q": "ubuntu", "offset": 10, "limit": 10, "apikey": "SECRET"}

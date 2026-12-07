@@ -14,7 +14,8 @@ const PAGE_HINT = () => ({
 });
 
 const row = (ico, label, sub, onclick, extra) =>
-  h("div.item.m-row", { onclick, role: onclick ? "button" : null, tabindex: onclick ? 0 : null },
+  h("div.item.m-row", { onclick, role: onclick ? "button" : null, tabindex: onclick ? 0 : null,
+    onkeydown: onclick && ((e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onclick(); } }) },
     h("span.m-ico", icon(ico)),
     h("div.stack.spacer", { style: { gap: "1px", minWidth: 0 } }, h("span", label), sub && h("span.muted.small", sub)),
     extra, onclick && h("span.muted", icon("right")));
@@ -26,7 +27,8 @@ export default {
     root.append(...[
       h("header.page", h("h1", t("More"))),
 
-      store.people.length ? h("div.card.m-profile", { onclick: () => choosePerson(), role: "button", tabindex: 0 },
+      store.people.length ? h("div.card.m-profile", { onclick: () => choosePerson(), role: "button", tabindex: 0,
+          onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); choosePerson(); } } },
         h("span.m-avatar", (person() || "?").slice(0, 1).toUpperCase()),
         h("div.stack.spacer", { style: { gap: "1px" } },
           h("b", person() || t("Nobody chosen")), h("span.muted.small", t("Who is using this phone"))),
@@ -83,7 +85,7 @@ function pushRow() {
 function tabEditor() {
   const box = h("div.stack", { style: { gap: "10px" } });
   let tabs = [...pinnedTabs()];
-  const save = () => savePrefs({ tabs });
+  const save = () => act(() => savePrefs({ tabs }));
   const all = pinnable();
   const page = (id) => all.find((x) => x.id === id);
   const inBar = tabs.map((id, i) => h("div.item.m-row",

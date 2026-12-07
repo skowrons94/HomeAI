@@ -82,7 +82,9 @@ def siblings_of(video: str) -> list[str]:
     except OSError:
         return []
     stem = Path(video).stem.lower()
-    subs = [n for n in names if Path(n).suffix.lower() in SUB_EXT and n.lower().startswith(stem)]
+    # "stem.srt" / "stem.it.srt", not a longer stem: "Show - S01E10" must not take the
+    # subtitles of "Show - S01E100" with it
+    subs = [n for n in names if Path(n).suffix.lower() in SUB_EXT and n.lower().startswith(stem + ".")]
     if not subs and sum(Path(n).suffix.lower() in VIDEO_EXT for n in names) == 1:
         subs = [n for n in names if Path(n).suffix.lower() in SUB_EXT]
     return [str(folder / n) for n in subs]

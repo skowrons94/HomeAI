@@ -170,7 +170,7 @@ export default {
 function fmtVal(v, unit) {
   if (v === null || v === undefined) return "–";
   const a = Math.abs(v);
-  const s = a >= 100 ? v.toFixed(0) : a >= 10 ? v.toFixed(1) : v.toFixed(2).replace(/\.?0+$/, "") || "0";
+  const s = a >= 100 ? fmt.num(v, 0) : a >= 10 ? fmt.num(v, 1) : fmt.num(v, 2);
   return unit ? `${s}${/^[°%]/.test(unit) ? "" : " "}${unit}` : s;
 }
 

@@ -74,6 +74,53 @@ def test_homekit_aids_stable():
         assert HomeKit(None, {}, d)._aid("govee.a") == 4  # persisted
 
 
+
+def test_history_keeps_last_quick_change():
+    """20 -> 21 -> (10 s later) 21.5: the 21.5 used to be dropped until the value changed again."""
+    import hub.core as C
+    with tempfile.TemporaryDirectory() as d:
+        hub = make_hub(Path(d))
+        hub.add_entity(Entity("t.c", "Zone", "sensor", "t", state={"temperature": 20.0}))
+        hub.update("t.c", temperature=21.0)
+        hub.update("t.c", temperature=21.5)  # within HISTORY_MIN: pending
+        key = ("t.c", "temperature")
+        assert hub._history_pending[key] == 21.5
+        t, v = hub._history_last[key]
+        hub._history_last[key] = (t - C.HISTORY_MIN - 1, v)  # time passes
+        asyncio.run(hub._flush_history())
+        assert hub._history_last[key][1] == 21.5 and not hub._history_pending
+
+
+def test_plugin_restarts_are_serialised_and_actions_own_tasks():
+    from hub.core import Plugin, current_plugin
+    with tempfile.TemporaryDirectory() as d:
+        hub = make_hub(Path(d))
+        starts, owners = [], []
+
+        class Slow(Plugin):
+            name = "slow"
+
+            async def start(self):
+                starts.append(("begin", id(self)))
+                await asyncio.sleep(0.05)
+                starts.append(("end", id(self)))
+
+        hub.plugin_class = lambda name: Slow
+        hub.cfg = type("Cfg", (), {"plugin_enabled": lambda self, n: True, "plugin": lambda self, n: {}})()
+
+        async def main():
+            await asyncio.gather(hub.start_plugin("slow"), hub.start_plugin("slow"))
+
+            async def act():
+                owners.append(current_plugin.get())
+            hub.add_entity(Entity("slow.x", "X", "switch", "slow", actions={"go": act}))
+            await hub.call("slow.x", "go")
+        asyncio.run(main())
+        # the second start waits for the first one to finish: never two start() at once
+        assert [k for k, _ in starts] == ["begin", "end", "begin", "end"], starts
+        assert owners == ["slow"] and current_plugin.get() is None
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

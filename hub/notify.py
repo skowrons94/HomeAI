@@ -10,6 +10,7 @@ config.toml:
 
 from __future__ import annotations
 
+import html
 import logging
 
 import aiohttp
@@ -72,11 +73,12 @@ class Notifier:
             log.warning("ntfy failed: %s", err)
 
     async def _telegram(self, title, body, url):
-        text = f"*{title}*\n{body}" + (f"\n{url}" if url else "")
+        # HTML with escaped text: Markdown made Telegram refuse (400) any title with _ * ` [
+        text = f"<b>{html.escape(title)}</b>\n{html.escape(body or '')}" + (f"\n{html.escape(url)}" if url else "")
         try:
             async with self.hub.http.post(
                 f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
-                json={"chat_id": self.tg_chat, "text": text, "parse_mode": "Markdown"},
+                json={"chat_id": self.tg_chat, "text": text, "parse_mode": "HTML"},
                 timeout=TIMEOUT,
             ) as r:
                 if r.status >= 300:

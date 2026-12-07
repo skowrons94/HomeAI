@@ -167,6 +167,10 @@ class Hub:
         self.restart_requested = False
         self.shutdown = asyncio.Event()  # set to stop (or restart) the process
         self._history_last: dict[tuple[str, str], tuple[float, Any]] = {}
+        # a change that came within HISTORY_MIN of the last sample: written by _flush_history,
+        # else a setpoint moved twice in 30 s kept its middle value in the charts for days
+        self._history_pending: dict[tuple[str, str], Any] = {}
+        self._plugin_locks: dict[str, asyncio.Lock] = {}
         self.zeroconf = None  # shared AsyncZeroconf, created in start()
         self.http = None  # shared aiohttp.ClientSession, created in start()
         self.started = time.time()
@@ -227,7 +231,12 @@ class Hub:
         if fn is None:
             raise KeyError(f"{entity_id} has no action {action}")
         log.info("%s.%s(%s)", entity_id, action, params or "")
-        return await fn(**params)
+        # tasks / accessories the action creates belong to its plugin (cancelled on reload)
+        tok = current_plugin.set(e.plugin or current_plugin.get())
+        try:
+            return await fn(**params)
+        finally:
+            current_plugin.reset(tok)
 
     def _changed(self, e: Entity) -> None:
         for cb in self.listeners:
@@ -249,9 +258,23 @@ class Hub:
             if last and last[1] == v and now - last[0] < HISTORY_EVERY:
                 continue
             if last and now - last[0] < HISTORY_MIN:
+                self._history_pending[(e.id, key)] = v
                 continue
+            self._history_pending.pop((e.id, key), None)
             self._history_last[(e.id, key)] = (now, v)
             self.store.add_history(e.id, key, v, now)
+
+    async def _flush_history(self) -> None:
+        now = time.time()
+        for k, v in list(self._history_pending.items()):
+            last = self._history_last.get(k)
+            if last and now - last[0] < HISTORY_MIN:
+                continue
+            del self._history_pending[k]
+            if k[0] not in self.entities:
+                continue
+            self._history_last[k] = (now, v)
+            self.store.add_history(k[0], k[1], v, now)
 
     # -- event bus (server-sent events) ---------------------------------------
 
@@ -325,7 +348,9 @@ class Hub:
         out = []
         for name in names:
             info = {"name": name, "title": name.title(), "description": "", "icon": "plug",
-                    "schema": [], "enabled": self.cfg.plugin_enabled(name)}
+                    "schema": [], "enabled": self.cfg.plugin_enabled(name),
+                    # Apple Home accessories it has on the bridge: turning it off removes them
+                    "homekit": sum(1 for o in self.homekit.owners.values() if o == name)}
             try:
                 cls = self.plugin_class(name)
                 info.update(title=cls.title or name.title(), description=cls.description,
@@ -345,9 +370,17 @@ class Hub:
             log.error("plugin %s failed to start: %s", p.name, p.error,
                       exc_info=not isinstance(err, (asyncio.TimeoutError, OSError)))
 
+    def _plugin_lock(self, name: str) -> asyncio.Lock:
+        return self._plugin_locks.setdefault(name, asyncio.Lock())
+
     async def start_plugin(self, name: str) -> Plugin | None:
-        """(Re)start one plugin with its current config."""
-        await self.stop_plugin(name)
+        """(Re)start one plugin with its current config. Serialised per plugin: two quick
+        saves must not leave the first instance's start() running beside the second."""
+        async with self._plugin_lock(name):
+            return await self._restart_plugin(name)
+
+    async def _restart_plugin(self, name: str) -> Plugin | None:
+        await self._stop_plugin(name)
         if not self.cfg.plugin_enabled(name):
             return None
         try:
@@ -363,6 +396,10 @@ class Hub:
     async def stop_plugin(self, name: str, forget_homekit: bool = False) -> None:
         """Stop a plugin, cancel its tasks and drop its entities. HomeKit
         accessories stay (they follow entities by id) unless ``forget_homekit``."""
+        async with self._plugin_lock(name):
+            await self._stop_plugin(name, forget_homekit)
+
+    async def _stop_plugin(self, name: str, forget_homekit: bool = False) -> None:
         p = self.plugins.pop(name, None)
         if p is None:
             return
@@ -477,6 +514,7 @@ class Hub:
                 log.error("plugin %s can't be loaded: %s", name, err)
         await asyncio.gather(*(self._start_plugin(p) for p in self.plugins.values()))
         await self.homekit.start()
+        self.every(HISTORY_MIN, self._flush_history, "history flush")
         self._watch_loop()
 
     def _watch_loop(self, limit: float = 1.0) -> None:

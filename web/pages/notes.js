@@ -36,8 +36,14 @@ function card(n) {
   const list = items.length ? h("div.n-items", items.map((it, i) =>
     h("label.n-item" + (it.done ? ".done" : ""), { onclick: (e) => e.stopPropagation() },
       h("input", { type: "checkbox", checked: it.done, onchange: (e) => {
-        const next = items.map((x, j) => (j === i ? { ...x, done: e.target.checked } : x));
-        act(async () => { await save(n.id, { items: next }); draw(); });
+        const box = e.target, label = box.closest(".n-item");
+        const next = items.map((x, j) => (j === i ? { ...x, done: box.checked } : x));
+        label.classList.toggle("done", box.checked);
+        act(async () => {
+          try { await save(n.id, { items: next }); }
+          catch (err) { box.checked = it.done; label.classList.toggle("done", it.done); throw err; } // not saved: undo the tick
+          draw();
+        });
       } }),
       h("span", it.text)))) : null;
   return h(`div.n-card.c-${n.color}`, { onclick: () => openNote(n) },

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 from . import nutrition, parse
@@ -405,10 +406,9 @@ class Book:
         return rows[0]["t"]
 
     def nutrition(self, days: int = 7) -> dict:
-        now = time.time()
         out = []
         for i in range(days - 1, -1, -1):
-            d = time.strftime("%Y-%m-%d", time.localtime(now - i * 86400))
+            d = (date.today() - timedelta(days=i)).isoformat()  # not now-86400*i: DST days are 23/25 h
             t = self.store.query("SELECT COALESCE(SUM(kcal), 0) AS t FROM recipes_log WHERE day=?", (d,))[0]["t"]
             out.append({"day": d, "kcal": t})
         return {"today": out[-1]["kcal"], "goal": self.goal, "days": out}

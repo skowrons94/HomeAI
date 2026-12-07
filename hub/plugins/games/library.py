@@ -29,7 +29,11 @@ INSTALLER = re.compile(r"^(setup|install|installer)(?![a-z0-9])|[_\- .](setup|in
 VERSION_DIR = re.compile(r"^v?\d+(\.\d+)*[\w.+-]*$", re.I)
 NAME_VERSION = re.compile(r"^(?P<t>.*?)[\s_]*[\(\[]?\bv(?P<v>\d[\w.+-]*)[\)\]]?$", re.I)
 SYSTEM = re.compile(r"^[a-z0-9_-]{1,32}$")
-MAX_FILES = 20000
+MAX_FILES = 50000  # file lists are kept in memory (Pi 3, 1 GB)
+
+
+class TooManyFiles(OSError):
+    """A game folder bigger than MAX_FILES: listed as a problem, never installed half."""
 
 
 def slug(s: str) -> str:
@@ -72,8 +76,9 @@ def _walk(d: Path) -> tuple[list[dict], int]:
                 continue
             out.append({"p": rel, "s": size})
             total += size
-            if len(out) >= MAX_FILES:
-                return out, total
+            if len(out) > MAX_FILES:
+                # a silently cut list made the Deck install an incomplete game
+                raise TooManyFiles(f"more than {MAX_FILES} files: too big to install from the hub")
     return out, total
 
 

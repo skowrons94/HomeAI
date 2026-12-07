@@ -194,5 +194,6 @@
   "{n} files will be rewritten on the NAS (only the tags, never the audio).": "{n} file verranno riscritti sul NAS (solo i tag, mai l'audio).",
   "{n} listens · {h} hours of music": "{n} ascolti · {h} ore di musica",
   "“{a}” becomes part of “{b}”.": "«{a}» entra a far parte di «{b}».",
-  "“{name}” will be added to the album you choose, as one of its discs:": "«{name}» sarà aggiunto all'album che scegli, come uno dei suoi dischi:"
+  "“{name}” will be added to the album you choose, as one of its discs:": "«{name}» sarà aggiunto all'album che scegli, come uno dei suoi dischi:",
+  "{artist} discography": "Discografia di {artist}"
 }

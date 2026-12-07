@@ -176,6 +176,10 @@ class Downloads:
         self._publish()
         return {"hash": h, "name": release["name"]}
 
+    def failed_hashes(self) -> set[str]:
+        return {r["hash"].lower() for r in self.store.query(
+            "SELECT hash FROM media_downloads WHERE state='failed'") if r["hash"]}
+
     # -- polling -------------------------------------------------------------------------
 
     async def poll(self) -> None:
@@ -196,6 +200,9 @@ class Downloads:
                 if saved and h not in self._importing and time.time() >= self._lib_retry_at:  # moved out of Transmission, import pending
                     self._importing.add(h)
                     self.hub.spawn(self._import(h, saved), f"import {row['name']}")
+                elif row["state"] == "seeding":  # removed from Transmission by hand: the copy is in the library
+                    self._update(h, state="imported")
+                    changed = True
                 elif row["state"] in ("queued", "downloading"):
                     self._update(h, state="removed", error="removed from Transmission")
                     changed = True

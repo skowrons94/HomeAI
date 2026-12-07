@@ -152,6 +152,36 @@ class Library:
             for k in key_variants(s["title"]):
                 self.shows[k] = s
 
+    def _write_index(self, movies: list, shows: list, eps: list) -> None:
+        """Rewrite the index in one transaction (runs in a thread: ~1000 rows block the loop on a Pi)."""
+        db = self.store
+        with db.lock:  # RLock: the whole transaction stays together
+            # keep resolved posters across rescans
+            old_m = {r["path"]: r for r in db.query("SELECT path, meta_id, poster, genres FROM media_lib_movies")}
+            old_s = {r["path"]: r for r in db.query("SELECT path, meta_id, poster, genres FROM media_lib_shows")}
+            db.execute("BEGIN")
+            try:
+                db.execute("DELETE FROM media_lib_movies")
+                db.execute("DELETE FROM media_lib_shows")
+                db.execute("DELETE FROM media_lib_episodes")
+                keep = lambda o: {"meta_id": o.get("meta_id"), "poster": o.get("poster"), "genres": o.get("genres")}  # noqa: E731
+                db.db.executemany(
+                    "INSERT OR REPLACE INTO media_lib_movies (path,title,norm,year,quality,size,mtime,"
+                    "meta_id,poster,genres) VALUES "
+                    "(:path,:title,:norm,:year,:quality,:size,:mtime,:meta_id,:poster,:genres)",
+                    [{**m, **keep(old_m.get(m["path"], {}))} for m in movies])
+                db.db.executemany(
+                    "INSERT OR REPLACE INTO media_lib_shows (path,title,norm,year,episodes,size,mtime,"
+                    "meta_id,poster,genres) VALUES "
+                    "(:path,:title,:norm,:year,:episodes,:size,:mtime,:meta_id,:poster,:genres)",
+                    [{**s, **keep(old_s.get(s["path"], {}))} for s in shows])
+                db.db.executemany("INSERT OR REPLACE INTO media_lib_episodes VALUES "
+                                  "(:show_path,:season,:episode,:path)", eps)
+                db.execute("COMMIT")
+            except Exception:
+                db.execute("ROLLBACK")
+                raise
+
     async def scan(self) -> dict:
         if self.scanning:
             return self.stats()
@@ -169,41 +199,12 @@ class Library:
                 return self.stats()
             movies = await asyncio.to_thread(scan_movies, self.movies_dir)
             shows, eps = await asyncio.to_thread(scan_series, self.series_dir)
+            await asyncio.to_thread(self._write_index, movies, shows, eps)
         except OSError as err:
             log.warning("library scan failed: %s", err)
             return self.stats()
         finally:
             self.scanning = False
-        db = self.store
-        # keep resolved posters across rescans
-        old_m = {r["path"]: r for r in db.query("SELECT path, meta_id, poster, genres FROM media_lib_movies")}
-        old_s = {r["path"]: r for r in db.query("SELECT path, meta_id, poster, genres FROM media_lib_shows")}
-        db.execute("BEGIN")
-        try:
-            db.execute("DELETE FROM media_lib_movies")
-            db.execute("DELETE FROM media_lib_shows")
-            db.execute("DELETE FROM media_lib_episodes")
-            for m in movies:
-                o = old_m.get(m["path"], {})
-                db.execute("INSERT OR REPLACE INTO media_lib_movies (path,title,norm,year,quality,size,mtime,"
-                           "meta_id,poster,genres) VALUES "
-                           "(:path,:title,:norm,:year,:quality,:size,:mtime,:meta_id,:poster,:genres)",
-                           {**m, "meta_id": o.get("meta_id"), "poster": o.get("poster"),
-                            "genres": o.get("genres")})
-            for s in shows:
-                o = old_s.get(s["path"], {})
-                db.execute("INSERT OR REPLACE INTO media_lib_shows (path,title,norm,year,episodes,size,mtime,"
-                           "meta_id,poster,genres) VALUES "
-                           "(:path,:title,:norm,:year,:episodes,:size,:mtime,:meta_id,:poster,:genres)",
-                           {**s, "meta_id": o.get("meta_id"), "poster": o.get("poster"),
-                            "genres": o.get("genres")})
-            for e in eps:
-                db.execute("INSERT OR REPLACE INTO media_lib_episodes VALUES "
-                           "(:show_path,:season,:episode,:path)", e)
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            raise
         self.last_scan = time.time()
         self.store.set("media.library.last_scan", self.last_scan)
         self._load()

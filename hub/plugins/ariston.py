@@ -559,8 +559,12 @@ class AristonThermostat(Accessory):
                         "minStep": e.attrs["step"]},
             setter_callback=self._set_temp)
         svc.configure_char("TemperatureDisplayUnits", value=0)
-        hub.listeners.append(lambda ent: ent.id == entity_id and self.sync(ent))
+        hub.listeners.append(self._on_entity)  # bound method: removed when the accessory is detached
         self.sync(e)
+
+    def _on_entity(self, ent):
+        if ent.id == self.entity_id:
+            self.sync(ent)
 
     def sync(self, e):
         st = e.state
@@ -609,8 +613,12 @@ class AristonLevelThermostat(Accessory):
                                              "minStep": e.attrs["step"]},
             setter_callback=self._set_temp)
         svc.configure_char("TemperatureDisplayUnits", value=0)
-        hub.listeners.append(lambda ent: ent.id == entity_id and self.sync(ent))
+        hub.listeners.append(self._on_entity)  # bound method: removed when the accessory is detached
         self.sync(e)
+
+    def _on_entity(self, ent):
+        if ent.id == self.entity_id:
+            self.sync(ent)
 
     def sync(self, e):
         st = e.state

@@ -256,6 +256,17 @@ def test_integration_git():
     asyncio.run(integration())
 
 
+def test_regression_parse_huge_number_and_bad_utf8():
+    from hub.plugins.sync import recipes_md
+    from hub.plugins.sync.feed import read_feed
+    rec = recipes_md.parse("---\ntitle: A\nservings: inf\nauthor: x\n---\n## Ingredienti\n- a\n")
+    assert rec["servings"] is None
+    d = Path(tempfile.mkdtemp())
+    f = d / "mango.jsonl"
+    f.write_bytes(b"\xff\xfe not json\n")
+    assert read_feed(f) == []
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

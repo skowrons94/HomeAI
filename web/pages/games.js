@@ -765,6 +765,7 @@ async function search(fresh = true) {
   } catch (e) {
     if (my !== findSeq) return;
     fx.error = e.message;
+    if (!fresh) fx.page -= 1;      // "Load more" must retry the same page
   }
   fx.loading = false;
   drawResults();
@@ -1106,6 +1107,7 @@ export default {
     ensureCss(`/static/pages/games.css?v=${window.CASA_V}`);
     loaded = false;
     root = h("div.gm");
+    const myRoot = root; // captured before any await: a newer render may replace root meanwhile
     els.banner = h("div");
     els.chips = h("div.gm-chips");
     els.q = h("input", { type: "search", placeholder: t("Search…"), value: query, autocomplete: "off", enterkeyhint: "search",
@@ -1143,6 +1145,6 @@ export default {
     if (view.tab === "discover") ensureDiscover(); else drawDiscover();
     await Promise.all([loadLibrary(), loadDownloads()]);
     schedule();
-    return () => { clearTimeout(timer); discoverSeq++; root = null; };
+    return () => { if (root !== myRoot) return; clearTimeout(timer); discoverSeq++; root = null; }; // a newer render owns the state
   },
 };

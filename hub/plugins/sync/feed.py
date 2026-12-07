@@ -152,7 +152,7 @@ def read_feed(path: Path, user: str | None = None) -> list[dict]:
     user = user if user is not None else path.stem
     out = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except FileNotFoundError:
         return out
     for n, line in enumerate(lines, 1):

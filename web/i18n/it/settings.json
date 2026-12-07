@@ -176,5 +176,6 @@
   "Device": "Dispositivo",
   "Downloads": "Download",
   "Movies": "Film",
-  "Series": "Serie TV"
+  "Series": "Serie TV",
+  "Turning {name} off removes its {n} accessories from the Apple Home app, with their rooms and automations. Turning it on again adds them back, but rooms and automations must be set up again. Continue?": "Spegnendo {name} i suoi {n} accessori spariscono dall'app Casa di Apple, insieme a stanze e automazioni. Riaccendendolo tornano, ma stanze e automazioni vanno reimpostate. Continuare?"
 }

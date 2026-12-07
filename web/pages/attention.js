@@ -92,7 +92,10 @@ export function openAttention(mode = "list") {
     refreshAttention().catch(() => {});
     draw();
   };
-  const run = (item, btn) => act(async () => { await runAction(item); await reload(); }, btn);
+  const run = (item, btn) => act(async () => {
+    if (item.action?.type === "page") s.close();   // the sheet would stay on top of the page it opens
+    await runAction(item); await reload();
+  }, btn);
   const doDismiss = (item, btn) => act(async () => { await dismiss(item); await reload(); }, btn);
 
   const empty = (text) => h("div.at-done", h("div.at-bigico", icon("check")),

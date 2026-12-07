@@ -211,7 +211,12 @@ export function errorCard(message, { title, retry, back } = {}) {
 /** Modal sheet; returns {el, close}. */
 export function sheet(title, content, { wide = false, onClose } = {}) {
   const close = () => { bd.remove(); document.removeEventListener("keydown", esc); onClose?.(); };
-  const esc = (e) => e.key === "Escape" && close();
+  // only the topmost sheet closes: every open sheet listens, so the others must ignore it
+  const esc = (e) => {
+    if (e.key !== "Escape" || e.defaultPrevented) return;
+    const open = document.querySelectorAll("body > .backdrop");
+    if (open[open.length - 1] === bd) { e.preventDefault(); close(); }
+  };
   const body = h("div.stack", content);
   const bd = h("div.backdrop", { onclick: (e) => e.target === bd && close() },
     h(`div.sheet${wide ? ".wide" : ""}`,
@@ -251,6 +256,7 @@ export const fmt = {
     return `${n.toFixed(n < 10 && i ? 1 : 0)} ${u[i]}`;
   },
   ago(ts) {
+    if (!ts) return t("never");
     const s = Date.now() / 1000 - ts;
     if (s < 60) return t("just now");
     if (s < 3600) return t("{n} min ago", { n: Math.floor(s / 60) });
@@ -440,9 +446,13 @@ function showLogin() {
   const pw = h("input", { type: "password", name: "password", placeholder: t("Password"), autocomplete: "current-password" });
   const go = async (e) => {
     e.preventDefault();
-    const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
-                                          body: JSON.stringify({ password: pw.value }) });
-    if (r.ok) location.reload(); else toast(t("Wrong password"), true);
+    let r;
+    try {
+      r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+                                      body: JSON.stringify({ password: pw.value }) });
+    } catch { toast(t("Can't reach the hub - check the Wi-Fi or VPN"), true); return; }
+    if (r.ok) location.reload();
+    else toast(r.status === 401 || r.status === 403 ? t("Wrong password") : t("The hub answered {status}", { status: r.status }), true);
   };
   document.body.append(h("div.backdrop#login",
     h("form.sheet.stack", { onsubmit: go, style: { maxWidth: "360px" } },
@@ -490,7 +500,7 @@ let navSeq = 0;   // a newer navigation supersedes a render still awaiting
 
 async function render() {
   const my = ++navSeq;
-  const [id = "home", ...args] = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  const [id = "home", ...args] = location.hash.replace(/^#\/?/, "").split("/").map((x) => { try { return decodeURIComponent(x); } catch { return x; } });
   const page = PAGES.find((p) => p.id === id) || PAGES[0];
   const pinned = pinnedTabs();
   document.querySelectorAll("nav a.tab").forEach((a) => {

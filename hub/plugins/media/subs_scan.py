@@ -14,6 +14,7 @@ State: kv ``media.subs.scan`` = {paused, day, done_today}; the per-video results
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -110,13 +111,30 @@ class Scanner:
         if force or not self.items or time.time() - self.surveyed_at > SURVEY_EVERY:
             self.items = await asyncio.to_thread(self._survey)
             self.surveyed_at = time.time()
-        self.counts = self._count()
+        self.counts = await self.recount()
+
+    async def recount(self) -> dict:
+        """Counts computed in a thread from one query: a store.get per library file on the loop blocks it."""
+        return await asyncio.to_thread(self._count)
+
+    def _states(self) -> dict:
+        """All per-video records at once, by key (one query instead of one per file)."""
+        out = {}
+        for r in self.store.query("SELECT key, value FROM kv WHERE key LIKE 'media.subs.%'"):
+            try:
+                out[r["key"]] = json.loads(r["value"])
+            except ValueError:
+                pass
+        return out
+
+    def _state(self, path: str, states: dict | None):
+        return self.subs.state(path) if states is None else states.get(f"media.subs.{sha(path)}")
 
     # -- counting ---------------------------------------------------------------------------
 
-    def _due(self, it: dict, now: float) -> bool:
+    def _due(self, it: dict, now: float, states: dict | None = None) -> bool:
         """Still to look at: never processed, or its last result is old enough to try again."""
-        st = self.subs.state(it["path"])
+        st = self._state(it["path"], states)
         if it.get("has_sub") and not (st and st.get("translated")):
             return False
         if not st:
@@ -128,10 +146,11 @@ class Scanner:
 
     def _count(self) -> dict:
         now = time.time()
+        states = self._states()
         c = {"total": len(self.items), "todo": 0, "found": 0, "translated": 0, "not_found": 0,
              "present": 0, "skipped": 0, "error": 0}
         for it in self.items:
-            st = self.subs.state(it["path"]) or {}
+            st = self._state(it["path"], states) or {}
             s = st.get("status")
             if st.get("translated") or s == "translated":
                 c["translated"] += 1
@@ -145,7 +164,7 @@ class Scanner:
                 c["error"] += 1
             elif s == "not_found":
                 c["not_found"] += 1
-            if self._due(it, now):
+            if self._due(it, now, states):
                 c["todo"] += 1
         return c
 
@@ -176,8 +195,9 @@ class Scanner:
 
     def _next(self) -> dict | None:
         now = time.time()
+        states = self._states()
         for it in self.items:
-            if self._due(it, now):
+            if self._due(it, now, states):
                 return it
         return None
 
@@ -205,10 +225,10 @@ class Scanner:
                 if why:
                     self.reason = why
                     return
-                it = self._next()
+                it = await asyncio.to_thread(self._next)
                 if it is None:
                     self.reason = "nothing left to do"
-                    self.counts = self._count()
+                    self.counts = await self.recount()
                     return
                 self.reason = ""
                 self.current = Path(it["path"]).name
@@ -218,8 +238,8 @@ class Scanner:
                     self.current = ""
                 if outcome not in CHEAP:
                     self._save(done_today=st.get("done_today", 0) + 1)
-                    self.counts = self._count()
+                    self.counts = await self.recount()
                     return  # one real search per step; the next one comes on the next tick
                 if self.store.get("media.subs.scan", {}).get("paused"):
                     return
-            self.counts = self._count()
+            self.counts = await self.recount()

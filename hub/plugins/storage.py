@@ -474,10 +474,15 @@ class StoragePlugin(Plugin):
         return web.json_response(await self.info())
 
     async def r_shares(self, request):
-        b = await request.json()
-        host = (b.get("host") or self.host).strip()
-        user = b.get("username", self.user)
-        pw = b.get("password", "")
+        try:
+            b = await request.json()
+            if not isinstance(b, dict):
+                raise ValueError
+            host = str(b.get("host") or self.host).strip()
+            user = str(b.get("username", self.user) or "")
+            pw = str(b.get("password", "") or "")
+        except ValueError:
+            return self._err(_("Expected a JSON body"))
         if pw in ("", SECRET) and host == self.host and user == self.user:
             pw = self.password
         try:
@@ -489,7 +494,12 @@ class StoragePlugin(Plugin):
         return web.json_response({"shares": shares})
 
     async def r_mount(self, request):
-        b = await request.json() if request.can_read_body else {}
+        try:
+            b = await request.json() if request.can_read_body else {}
+            if not isinstance(b, dict):
+                raise ValueError
+        except ValueError:
+            return self._err(_("Expected a JSON body"))
         try:
             return web.json_response(await self.mount(
                 b.get("host"), b.get("share"), b.get("username"), b.get("password"),

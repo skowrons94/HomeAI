@@ -109,7 +109,7 @@ class Planner:
         try:
             raw = body.get("servings")
             sv = int(round(float(self.book.default_servings if raw in (None, "") else raw)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError(_("Servings must be a number"))
         if not 1 <= sv <= 50:
             raise ValueError(_("Servings must be between 1 and 50"))

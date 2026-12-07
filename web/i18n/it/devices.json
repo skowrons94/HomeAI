@@ -37,6 +37,7 @@
   "Invalid share name": "Nome della condivisione non valido",
   "Mount point must be under /mnt or /media": "Il punto di mount deve stare in /mnt o /media",
   "Invalid SMB version": "Versione SMB non valida",
+  "Expected a JSON body": "Richiesta non valida",
   "Invalid mount point": "Punto di mount non valido",
   "smbclient is not installed (sudo apt install smbclient)": "smbclient non è installato (sudo apt install smbclient)",
   "Could not list shares": "Impossibile elencare le condivisioni",

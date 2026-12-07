@@ -39,6 +39,7 @@ class Watcher:
         self.auto_default = bool(cfg.get("auto_download", False))
         self.grace_days = float(cfg.get("italian_grace_days", 3))
         self.store.db.executescript(SCHEMA)
+        self._checking: set[str] = set()
 
     # -- CRUD ---------------------------------------------------------------------------
 
@@ -111,9 +112,12 @@ class Watcher:
             await self.check(r["key"])
 
     async def check(self, key: str) -> None:
+        if key in self._checking:  # add() spawns a check and tick() sees last_check=0: one at a time
+            return
         row = self.get(key)
         if not row:
             return
+        self._checking.add(key)
         try:
             if row["type"] == "movie":
                 await self._check_movie(row)
@@ -122,10 +126,14 @@ class Watcher:
         except Exception as err:
             log.warning("watchlist check %s failed: %s", row["title"], err)
             self._status(key, row["status"] or "error", _("check failed: {err}", err=err))
+        finally:
+            self._checking.discard(key)
         self._publish()
 
     async def _notify_once(self, row, tag: str, title: str, body: str):
-        data = row["data"]
+        cur = self.get(row["key"])  # fresh: row["data"] is older than what _best saved since (en_seen timers)
+        data = cur["data"] if cur else row["data"]
+        row["data"] = data
         if tag in data.setdefault("notified", []):
             return
         data["notified"] = (data["notified"] + [tag])[-200:]
@@ -162,7 +170,10 @@ class Watcher:
     async def _best(self, item, season=None, episode=None):
         """Best acceptable release; (None, _) if none or still in the Italian grace period."""
         res = await self.plugin.find_releases(item, season, episode)
-        ok = [r for r in res["releases"] if not r["rejected"]]
+        # a release whose download failed (no video file, broken import...) would be picked
+        # again on every check, every few hours
+        failed = self.plugin.downloads.failed_hashes()
+        ok = [r for r in res["releases"] if not r["rejected"] and (r.get("hash") or "").lower() not in failed]
         if not ok:
             return None, False
         best = ok[0]

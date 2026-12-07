@@ -84,5 +84,8 @@
   "Pause": "Pausa",
   "Play": "Riproduci",
   "Next": "Avanti",
-  "This phone": "Questo telefono"
+  "This phone": "Questo telefono",
+  "Can't reach the hub - check the Wi-Fi or VPN": "Hub non raggiungibile - controlla il Wi-Fi o la VPN",
+  "The hub answered {status}": "L'hub ha risposto {status}",
+  "never": "mai"
 }

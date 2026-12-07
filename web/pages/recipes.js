@@ -43,7 +43,9 @@ export default {
       h("div.tabs.r-tabs", TABS.map((k) =>
         h(`button${k === tab ? ".active" : ""}`, { onclick: () => go(`#/recipes/${k}`) }, TAB_LABEL()[k]))),
       body);
-    ({ discover: renderDiscover, week: renderWeek, mine: renderMine, fridge: renderFridge, shopping: renderShopping, today: renderToday })[tab](body);
+    // the tab renderers are not awaited by the router: a failed request must still show a message
+    Promise.resolve(({ discover: renderDiscover, week: renderWeek, mine: renderMine, fridge: renderFridge, shopping: renderShopping, today: renderToday })[tab](body))
+      .catch((e) => fill(body, h("div.empty", e.message)));
   },
 };
 
@@ -69,6 +71,7 @@ function renderDiscover(el) {
     input.value = ""; ss("r-q"); ss("r-from"); input.dispatchEvent(new Event("input")); intro(out, input, submit); input.focus();
   } }, icon("x"));
   const out = h("div");
+  let searchSeq = 0;
   const btn = h("button.primary", { type: "submit" });
   const label = () => { clear.hidden = !input.value; fill(btn, icon(isUrl(input.value) ? "download" : "search"), isUrl(input.value) ? t("Import") : t("Search")); };
   label();
@@ -81,8 +84,9 @@ function renderDiscover(el) {
     ss("r-q", q);
     if (isUrl(q)) return importRecipe({ url: q }, btn);
     fill(out, loading());
-    try { showResults(out, await P(`search?q=${enc(q)}`), q); }
-    catch (err) { fill(out, h("div.empty", err.message)); }
+    const mine = ++searchSeq;
+    try { const res = await P(`search?q=${enc(q)}`); if (mine === searchSeq) showResults(out, res, q); }
+    catch (err) { if (mine === searchSeq) fill(out, h("div.empty", err.message)); }
   };
   if (sg("r-opencook")) { ss("r-opencook"); renderCook(el); return; }
   fill(el, cookCard(el), h("form.r-search", { onsubmit: submit }, h("div.r-input", icon("search"), input, clear), btn), out);
@@ -146,6 +150,7 @@ function showResults(out, res, q) {
 }
 
 async function importRecipe(body, busyEl) {
+  if (busyEl.classList.contains("busy")) return;     // a second tap while importing must not import twice
   busyEl.classList.add("busy");
   if (busyEl.tagName === "BUTTON") busyEl.disabled = true;
   try {
@@ -314,7 +319,8 @@ async function renderMine(el) {
   const q = h("input", { type: "search", placeholder: t("Filter your recipes…") });
   const editBtn = h("button.r-editbtn", { onclick: () => { state.edit = !state.edit; refresh(); } });
   fill(el, h("div.r-search", h("div.r-input", icon("search"), q), editBtn), filters, list);
-  const tags = await P("tags");
+  const tags = await P("tags").catch(() => []);
+  let seq = 0;
   const paintFilters = () => fill(filters,
     h(`button.chipbtn${state.fav ? ".active" : ""}`, { onclick: () => { state.fav = !state.fav; refresh(); } }, icon("heart"), t("Favourites")),
     tags.slice(0, 14).map((x) => h(`button.chipbtn${state.tag === x.tag ? ".active" : ""}`,
@@ -323,7 +329,11 @@ async function renderMine(el) {
     paintFilters();
     fill(editBtn, icon(state.edit ? "check" : "edit"), state.edit ? t("Done editing") : t("Edit"));
     editBtn.classList.toggle("active", state.edit);
-    const items = await P(`recipes?fav=${state.fav ? 1 : 0}&tag=${enc(state.tag)}&q=${enc(state.q)}`);
+    const my = ++seq;      // a slower answer for an older filter must not replace the current list
+    let items;
+    try { items = await P(`recipes?fav=${state.fav ? 1 : 0}&tag=${enc(state.tag)}&q=${enc(state.q)}`); }
+    catch (e) { if (my === seq) fill(list, h("div.empty", e.message)); return; }
+    if (my !== seq) return;
     fill(list, items.length
       ? h(`div.r-grid${state.edit ? ".editing" : ""}`, items.map((r) => {
         const c = card({ ...r, meta: cardMeta(r) },
@@ -937,7 +947,7 @@ async function renderToday(el) {
     const bars = h("div.r-bars", nut.days.map((d) => h("div.bar", { title: `${d.day}: ${fmt.num(d.kcal)} kcal`,
       onclick: () => { day = d.day; paint(); } },
       h("div.col", h("div.goal", { style: { bottom: `${nut.goal / max * 100}%` } }), h(`div.fill${d.kcal > nut.goal ? ".over" : ""}${d.day === day ? ".sel" : ""}`, { style: { height: `${d.kcal / max * 100}%` } })),
-      h("div.lbl", new Date(d.day + "T12:00").toLocaleDateString(locale(), { weekday: "short" })),
+      h("div.lbl", fmt.weekday(new Date(d.day + "T12:00").getDay())),
       h("div.val", d.kcal ? fmt.num(d.kcal) : ""))));
 
     fill(body,
@@ -1126,7 +1136,7 @@ async function addToMenu(rec) {
       h("div.w-pickdays", Array.from({ length: 7 }, (_, i) => {
         const day = addDays(m, i), past = day < today, filled = !!plans[day]?.[meal];
         return h(`button${filled ? ".filled" : ""}${day === today ? ".today" : ""}`, { disabled: past, onclick: () => pick(day) },
-          h("span", dateOf(day).toLocaleDateString(locale(), { weekday: "short" })), h("b", dateOf(day).getDate()));
+          h("span", fmt.weekday(dateOf(day).getDay())), h("b", dateOf(day).getDate()));
       })))));
   }
   paint();

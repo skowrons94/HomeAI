@@ -89,11 +89,15 @@ export default {
       paintTabs(shown);
       results.classList.remove("m-stale");
       try {
-        if (v === "watchlist") await renderWatchlist(results, onView);
-        else if (v === "downloads") await renderDownloads(results, onView);
-        else if (v === "library") await renderLibrary(results, onView);
+        // each view paints into its own box: a slow older view finishing late writes into a detached
+        // element instead of over the tab you switched to
+        const box = h("div");
+        if (v !== "search") fill(results, box);
+        if (v === "watchlist") await renderWatchlist(box, onView);
+        else if (v === "downloads") await renderDownloads(box, onView);
+        else if (v === "library") await renderLibrary(box, onView);
         else if (v === "search") await renderSearch(results, args.join("/"), () => mine === viewSeq);
-        else await renderDiscover(results, args[0], args[1], () => mine === viewSeq);
+        else await renderDiscover(box, args[0], args[1], () => mine === viewSeq);
       } catch (e) {
         if (mine === viewSeq) fill(results, errorCard(e.message, { title: t("Couldn't load this page"), retry: () => showView(v, args) }));
       }
@@ -356,6 +360,7 @@ async function renderDiscover(el, kind, genre, current = () => true) {
 async function renderSectionList(el, key, current) {
   key = decodeURIComponent(key || "");
   const first = await P(`discover/section?key=${enc(key)}&page=1`);
+  if (!current()) return;
   const pg = pagedGrid((page) => page === 1 ? Promise.resolve(first) : P(`discover/section?key=${enc(key)}&page=${page}`),
     { current, keep: (it) => it.poster });
   // page 1 is already here: show it, then continue from page 2
@@ -513,7 +518,7 @@ function subsButton(it) {
     chip.textContent = key ? `${LABEL[key]}${st.length > 1 ? ` (${st.length})` : ""}` : "";
     chip.className = `chip ${key === "searching" ? "accent" : ["not_found", "error", "unverified"].includes(key) ? "warn" : key ? "ok" : ""}`;
     chip.title = r.states.map((s) => s.message || s.release || "").filter(Boolean).join("\n");
-    if (key === "searching" && n < 120) setTimeout(() => poll(n + 1).catch(() => {}), 3000);
+    if (key === "searching" && n < 120) setTimeout(() => { if (chip.isConnected) poll(n + 1).catch(() => {}); }, 3000);
   }
   poll().catch(() => {});
   return h("span.row.wrap", { style: { gap: "6px" } }, btn, chip);
@@ -698,8 +703,8 @@ async function renderWatchlist(el, on) {
           await P(`watchlist/${enc(w.key)}`, { method: "DELETE" }); paint(); }, e.currentTarget) }, icon("trash"))))));
   };
   fill(el, loading());
-  await paint();
   on((e) => e.detail.kind === "watchlist" && paint());
+  await paint();
 }
 
 // ---------------------------------------------------------------- files: phone download, delete
@@ -828,8 +833,8 @@ async function renderDownloads(el, on) {
       done.length ? [h("div.section", h("h2", t("Finished"))), h("div.list", done.slice(0, 30).map(dlRow))] : null);
   };
   fill(el, loading());
-  paint(await P("downloads"));
   on((e) => e.detail.kind === "downloads" && paint(e.detail.items));
+  paint(await P("downloads"));
 }
 
 // ---------------------------------------------------------------- library

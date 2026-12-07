@@ -16,7 +16,6 @@ try { view = { ...view, ...JSON.parse(localStorage.getItem(KEY) || "{}") }; } ca
 const saveView = () => { try { localStorage.setItem(KEY, JSON.stringify(view)); } catch { /* ignore */ } };
 
 let root = null;
-let timers = [];
 const els = {};
 let hist = { recent: [], top: [], stats: null, kind: "track", days: 30, topBusy: false };
 let lib = { albums: [], artists: [], genres: [], genre: "", configured: true, error: "", loaded: false, search: null, searchError: "" };
@@ -291,28 +290,39 @@ function tickBar() {
 
 // ---- data -----------------------------------------------------------------------------------
 
+let libSeq = 0;
 async function loadLibrary() {
+  const my = ++libSeq;           // a slower answer for a list you already left must not fill the new one
+  const stale = () => my !== libSeq;
   try {
     if (view.list === "artists") {
-      lib.artists = (await P("artists")).artists || [];
+      const r = (await P("artists")).artists || [];
+      if (stale()) return;
+      lib.artists = r;
       lib.configured = true;
     } else if (view.list === "history") {
       const [r, tp, st] = await Promise.all([P("listens/recent?limit=20"), P(`listens/top?kind=${hist.kind}&days=${hist.days}&limit=15`),
         P("listens/stats")]);
+      if (stale()) return;
       hist.recent = r.listens || []; hist.top = tp.top || []; hist.stats = st;
       lib.configured = true;
     } else if (view.list === "genres" && !lib.genre) {
-      lib.genres = (await P("genres")).genres || [];
+      const r = (await P("genres")).genres || [];
+      if (stale()) return;
+      lib.genres = r;
       lib.configured = true;
     } else if (view.list === "genres") {
       const d = await P(`albums?type=byGenre&genre=${encodeURIComponent(lib.genre)}&size=100`);
+      if (stale()) return;
       lib.albums = d.albums || []; lib.configured = d.configured !== false;
     } else {
       const d = await P(`albums?type=${encodeURIComponent(view.list)}&size=${view.list === "alphabeticalByName" ? 100 : 36}`);
+      if (stale()) return;
       lib.albums = d.albums || []; lib.configured = d.configured !== false;
     }
     lib.error = "";
   } catch (e) {
+    if (stale()) return;
     lib.error = e.message;
     if (view.list === "artists") lib.artists = [];
     else if (view.list === "history") { hist.recent = []; hist.top = []; }
@@ -470,9 +480,14 @@ function topRow(x, rank) {
     h("span.mu-meta.mu-dur.mu-plays", `▶ ${fmt.num(x.plays)}`));
 }
 
+let topSeq = 0;
 async function loadTop() {
+  const my = ++topSeq;
   hist.topBusy = true; drawHistory();
-  try { hist.top = (await P(`listens/top?kind=${hist.kind}&days=${hist.days}&limit=15`)).top || []; } catch { hist.top = []; }
+  let top = [];
+  try { top = (await P(`listens/top?kind=${hist.kind}&days=${hist.days}&limit=15`)).top || []; } catch { /* empty list */ }
+  if (my !== topSeq) return;
+  hist.top = top;
   hist.topBusy = false; drawHistory();
 }
 
@@ -500,8 +515,10 @@ const doSearch = debounce(async () => {
   if (q.length < 2) { lib.search = null; drawLibrary(); return; }
   put(els.body, h("div.empty", h("span.spin")));
   lib.searchError = "";
-  try { lib.search = await P(`search?q=${encodeURIComponent(q)}`); } catch (e) { lib.search = null; lib.searchError = e.message; }
+  let found = null;
+  try { found = await P(`search?q=${encodeURIComponent(q)}`); } catch (e) { lib.searchError = e.message; }
   if (q !== query.trim()) return;                                  // the box changed meanwhile
+  lib.search = found;
   if (lib.searchError) { put(els.body, inlineError(lib.searchError, doSearch)); return; }
   drawLibrary();
 }, 350);
@@ -1179,13 +1196,16 @@ function openFind(ctx) {
   const toggle = h("div.mu-row-tools");
   const s = sheet(t("Search trackers"), [head, toggle, list]);
   s.el.parentElement.classList.add("mu-sheet");
+  let runSeq = 0;
   const run = async () => {
-    head.textContent = disco ? `${ctx.artist} discography` : joinMeta(ctx.artist, ctx.album);
+    const mine = ++runSeq;
+    head.textContent = disco ? t("{artist} discography", { artist: ctx.artist }) : joinMeta(ctx.artist, ctx.album);
     put(toggle, chip(t("Album"), null, !disco, () => { disco = false; run(); }),
       chip(t("Discography"), null, disco, () => { disco = true; run(); }));
     put(list, h("div.empty", h("span.spin")));
     try {
       const d = await P(`find?artist=${encodeURIComponent(ctx.artist)}&album=${encodeURIComponent(ctx.album || "")}${disco ? "&discography=1" : ""}`);
+      if (mine !== runSeq) return;
       const out = [];
       if (d.disabled) {
         out.push(h("div.mu-card.mu-center", h("div.mu-ico", icon("search")), h("b", t("Search is off")),
@@ -1198,7 +1218,7 @@ function openFind(ctx) {
           : (d.error ? null : h("div.empty", t("No results."))));
       }
       put(list, ...out.filter(Boolean));
-    } catch (e) { put(list, h("div.mu-note.err", e.message)); }
+    } catch (e) { if (mine === runSeq) put(list, h("div.mu-note.err", e.message)); }
   };
   run();
 }
@@ -1305,6 +1325,13 @@ function openOutputs(onDone) {
   const list = h("div.mu-list-plain");
   let decided = false;
   const pick = (id) => {
+    if (id !== view.output && isPhone()) {   // leaving the phone: its audio must not keep playing unseen
+      phoneFlush(); audio.pause(); audio.removeAttribute("src"); pl.queue = []; pl.index = -1; pl.state = "idle";
+    } else if (id !== view.output && pl.remote && pl.remote.state && pl.remote.state !== "idle") {
+      // leaving a speaker: stop it too, or it keeps playing with nothing on screen to stop it
+      const old = view.output;
+      P("player/stop", { body: { output: old } }).catch((e) => toast(e.message, true));
+    }
     view.output = id; saveView(); pl.remote = null; decided = true;
     onDone?.(true);           // still inside the tap: the phone is allowed to start audio
     s.close(); pollRemote(); drawBar(); emit();
@@ -1445,11 +1472,14 @@ export default {
 
     const onChange = () => { if (barSig() !== lastBarSig) drawBar(); else tickBar(); };
     pl.listeners.add(onChange);
-    timers.push(setInterval(tickBar, 500));
-    timers.push(setInterval(pollRemote, 2500));
-    timers.push(setInterval(() => loadDownloads(), 4000));
+    // this render's own timers: a superseded render's cleanup runs while a newer one is on screen
+    const myRoot = root, timers = [setInterval(tickBar, 500), setInterval(pollRemote, 2500), setInterval(() => loadDownloads(), 4000)];
     await Promise.all([loadLibrary(), loadDownloads(), loadOutputs()]);
     pollRemote();
-    return () => { timers.forEach(clearInterval); timers = []; pl.listeners.delete(onChange); stopPreview(); root = null; bar = null; };
+    return () => {
+      timers.forEach(clearInterval); pl.listeners.delete(onChange);
+      if (root !== myRoot) return; // a newer Music render owns the page state now
+      stopPreview(); root = null; bar = null;
+    };
   },
 };

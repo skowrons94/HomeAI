@@ -142,6 +142,22 @@ def test_shopping_merge_and_scaling():
     assert len(b.shopping()) == 2
 
 
+def test_put_infinite_servings_is_a_value_error():
+    b, p, ids = setup(1)
+    try:
+        p.put("2026-10-12", "dinner", {"recipe_id": ids[0], "servings": float("inf")})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("inf servings accepted")
+
+
+def test_nutrition_days_are_consecutive():
+    b, p, ids = setup(0)
+    days = [d["day"] for d in b.nutrition(7)["days"]]
+    assert len(set(days)) == 7 and days[-1] == date.today().isoformat()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

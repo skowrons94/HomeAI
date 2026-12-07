@@ -36,6 +36,7 @@ from aiohttp import web
 from yarl import URL
 
 from . import i18n, settings
+from .core import current_plugin
 
 log = logging.getLogger("hub.web")
 COOKIE = "casa_session"
@@ -163,7 +164,13 @@ class WebServer:
         match.add_app(request.app)
         match.freeze()
         sub._match_info = match  # what aiohttp itself does after resolving
-        return await match.handler(sub)
+        # tasks / HomeKit accessories a route creates belong to the plugin: cancelled and
+        # removed when it is reloaded or turned off
+        tok = current_plugin.set(plugin.name)
+        try:
+            return await match.handler(sub)
+        finally:
+            current_plugin.reset(tok)
 
     # -- middlewares -------------------------------------------------------------
 

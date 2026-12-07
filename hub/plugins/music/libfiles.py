@@ -41,10 +41,10 @@ def locate(music_dir: Path, song: dict) -> Path | None:
     hits, seen = [], 0
     for base in _candidates(root, song):
         for dirpath, _dirs, names in os.walk(base):
+            seen += len(names)
+            if seen > MAX_WALK:
+                break                   # a huge share must not be walked to the end
             for n in names:
-                seen += 1
-                if seen > MAX_WALK:
-                    break
                 if not n.lower().endswith(ext):
                     continue
                 p = Path(dirpath) / n
