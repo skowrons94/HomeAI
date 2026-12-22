@@ -37,11 +37,12 @@ function card(n) {
     h("label.n-item" + (it.done ? ".done" : ""), { onclick: (e) => e.stopPropagation() },
       h("input", { type: "checkbox", checked: it.done, onchange: (e) => {
         const box = e.target, label = box.closest(".n-item");
-        const next = items.map((x, j) => (j === i ? { ...x, done: box.checked } : x));
-        label.classList.toggle("done", box.checked);
+        const done = box.checked, was = it.done;
+        it.done = done;   // in the shared list: a second tick sent before this one is saved keeps it
+        label.classList.toggle("done", done);
         act(async () => {
-          try { await save(n.id, { items: next }); }
-          catch (err) { box.checked = it.done; label.classList.toggle("done", it.done); throw err; } // not saved: undo the tick
+          try { await save(n.id, { items }); }
+          catch (err) { it.done = was; box.checked = was; label.classList.toggle("done", was); throw err; } // not saved: undo the tick
           draw();
         });
       } }),

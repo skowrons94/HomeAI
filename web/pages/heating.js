@@ -295,7 +295,7 @@ export default {
       const s = sheet(t("Gas tariffs"), [
         h("p.muted", t("Take them from your gas bill: the price per Smc is everything you pay for the gas used (materia gas, transport, system charges, excise and VAT) divided by the Smc billed; the fixed part is the monthly fee. When the price changes, add a row from that date: past days keep their own price.")),
         list,
-        h("button", { onclick: () => { rows.push({ from: new Date().toISOString().slice(0, 10), price: "", fixed: rows.at(-1)?.fixed ?? "", pcs: rows.at(-1)?.pcs ?? summary.kwh_per_m3 }); paint(); } },
+        h("button", { onclick: () => { rows.push({ from: new Date(Date.now() - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 10), price: "", fixed: rows.at(-1)?.fixed ?? "", pcs: rows.at(-1)?.pcs ?? summary.kwh_per_m3 }); paint(); } },
           icon("plus"), t("Add a price change")),
         h("button.primary", { onclick: (e) => act(async () => {
           const body = rows.filter((r) => r.from && r.price !== "").map((r) => ({

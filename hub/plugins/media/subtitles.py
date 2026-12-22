@@ -1,29 +1,35 @@
 """Automatic subtitles: find, validate and re-sync a subtitle in the user's first language.
 
 When a release is imported and its audio lacks the wanted language (profile.languages[0]) and no
-subtitle in that language sits next to the video, we ask OpenSubtitles / SubDL (free API keys),
-rank the candidates, and for each of the best three:
+subtitle in that language sits next to the video, we ask OpenSubtitles / SubDL (free API keys), drop
+what is for another film, episode or a cinema recording (``subs_match``), and for the best three:
 
     decode -> parse SRT -> language check -> duration check -> timing check against a reference
-    (sidecar subtitle in another language > embedded text stream > speech sampled from the audio)
+    (sidecar subtitle in another language > subtitle inside the video > speech sampled from the audio)
 
-The timing fit is one global line t' = a*t + b (a from the usual fps ratios). A subtitle whose
-best fit is still poor belongs to another cut and is rejected. The result is written next to the
-video as ``<stem>.<lang>.srt`` (what Infuse picks up). Videos without a result are retried every
-6 hours for 14 days.
+The timing fit is one global line t' = a*t + b (a from the usual fps ratios), checked piece by piece
+(``subs_fit``). A subtitle that doesn't fit belongs to another cut and is not saved; the closest ones
+stay in the state as ``options`` for a person to choose. The result is written next to the video as
+``<stem>.<lang>.srt`` (what Infuse picks up). Videos without a result are retried every 6 hours for
+14 days, and right after the OpenSubtitles limit resets when that was what stopped us.
+
+Jobs run one at a time, by urgency (``subs_queue``). OpenSubtitles gives a free account a few
+downloads a day: retries and the library scan leave part of them for new films and for the app
+(``Providers.os_left``). References and downloads are kept in the data dir (``subs_ref``).
 
 Per-video state lives in kv ``media.subs.<sha1(path)>``:
     {path, status, provider, release, score, offset, scale, checked_at, message}
 status: searching | found | in_sync | adapted | unverified | translated | not_found | error | skipped
 Also in the state: ``sha`` (of the file we wrote, so a hand-edited file is left alone), ``translated``
 ({provider, from, cues, chars, usd, at}: the Italian file is a machine translation and is replaced as soon
-as a real one is found) and ``job`` (the manual search / pick / adapt / translate that runs or just ran).
+as a real one is found), ``job`` (the search / pick / adapt / translate that runs or just ran), ``rejected``
+(candidates not to download again), ``options`` and ``blocked_until`` (waiting for the daily limit).
+What a running job is doing right now is only in memory: ``Subtitles.progress``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import bisect
 import contextlib
 import hashlib
 import io
@@ -36,7 +42,7 @@ import shutil
 import struct
 import time
 import zipfile
-from collections import Counter
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -46,7 +52,10 @@ import aiohttp
 from .downloads import LANG3, _is_within
 from .library import VIDEO_EXT, _videos
 from .ranking import parse
+from . import mkv_index, subs_fit, subs_match, subs_ref
 from . import subs_translate as T
+from .subs_fit import Ref
+from .subs_queue import IMPORT, MANUAL, RETRY, SCAN, JobQueue, Preempted
 from ...i18n import _
 
 log = logging.getLogger("hub.media.subtitles")
@@ -62,15 +71,17 @@ OK_STATUS = ("found", "in_sync", "adapted", "unverified", "translated")
 LANG_WORDS = {"italian": "it", "english": "en", "spanish": "es", "french": "fr", "german": "de",
               "portuguese": "pt"}
 
-SCALES = [1.0, 25 / 23.976, 23.976 / 25, 24 / 25, 25 / 24, 24 / 23.976, 23.976 / 24]
-MAX_SHIFT = 180.0
-BIN = 0.2
 THRESH_SUB = 0.40      # normalised overlap score needed against a subtitle reference
-THRESH_AUDIO = 0.30    # ... against sampled speech
+PEAK_AUDIO = 4.5       # sampled speech: how far the best offset stands out, in standard deviations of
+                       # the others. 227 comparisons with other films' subtitles gave at most 4.2.
 WIN_LEN = 180
 WIN_COUNT = 6
-WIN_AGREE = 0.3        # windows agree when their offsets are within this many seconds
-EMBEDDED_MAX_BYTES = 4 * 1024 ** 3
+WIN_BATCHES = ((0, 3, 5), (1, 2, 4))     # start, middle and end first
+SPEECH_FILTER = "silencedetect=noise=-30dB:d=0.3"
+EXTRACT_MAX_BYTES = 2 * 1024 ** 3        # ffmpeg reads the whole film to extract a stream
+KEEP_OPTIONS = 3
+OS_FREE_LIMIT = 5      # downloads a day of a free OpenSubtitles account, until the API tells
+QUOTA_KEY = "media.subs.quota.opensubtitles"
 
 # --------------------------------------------------------------------------- text
 
@@ -210,164 +221,58 @@ def extract_srt(data: bytes, season=None, episode=None) -> bytes | None:
 
 # --------------------------------------------------------------------------- alignment
 
-class Ref:
-    """Reference activity: merged intervals with cumulative coverage, onsets, and the region it covers."""
-
-    def __init__(self, intervals, lo=None, hi=None):
-        iv = sorted((a, b) for a, b in intervals if b > a)
-        self.onsets = sorted(a for a, _ in iv)
-        merged: list[list[float]] = []
-        for a, b in iv:
-            if merged and a <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], b)
-            else:
-                merged.append([a, b])
-        self.starts = [m[0] for m in merged]
-        self.ends = [m[1] for m in merged]
-        self.cum, tot = [], 0.0
-        for a, b in merged:
-            self.cum.append(tot)
-            tot += b - a
-        self.lo = lo if lo is not None else (self.starts[0] if self.starts else 0.0)
-        self.hi = hi if hi is not None else (self.ends[-1] if self.ends else 0.0)
-
-    def cov(self, t: float) -> float:
-        i = bisect.bisect_right(self.starts, t) - 1
-        if i < 0:
-            return 0.0
-        return self.cum[i] + min(t, self.ends[i]) - self.starts[i]
-
-    def density(self) -> float:
-        span = self.hi - self.lo
-        return (self.cov(self.hi) - self.cov(self.lo)) / span if span > 0 else 0.0
+def _settled(f: dict) -> dict:
+    same = f["scale"] == 1.0 and abs(f["offset"]) < 0.15
+    return {**f, "status": "in_sync" if same else "adapted", "why": "", **({"offset": 0.0} if same else {})}
 
 
-def overlap_score(cues, a: float, b: float, ref: Ref, min_dur: float = 20.0) -> tuple[float, int]:
-    """Cue-duration fraction on reference activity, normalised against chance (0 = random)."""
-    tot = ov = 0.0
-    n = 0
-    for s, e, *_ in cues:
-        s2, e2 = a * s + b, a * e + b
-        if s2 < ref.lo or e2 > ref.hi or e2 <= s2:
-            continue
-        tot += e2 - s2
-        ov += ref.cov(e2) - ref.cov(s2)
-        n += 1
-    d = ref.density()
-    if tot < min_dur or d >= 0.95:
-        return 0.0, n
-    return max(0.0, (ov / tot - d) / (1 - d)), n
+def verdict_sub(f: dict, thresh: float) -> dict:
+    """What a fit against another subtitle means: in_sync, adapted, or rejected with ``why`` = blind (the
+    reference can't tell), score (no offset fits) or cut (it fits a part of the film only)."""
+    f = {**f, "status": "rejected"}
+    if f["why"] == "blind" or f["score"] < thresh:
+        return f
+    if f["pieces"] < 3:
+        return {**f, "why": "blind"}
+    fits = sum(1 for d in f["detail"] if d[0] >= 0.3)
+    if fits < max(3, 0.6 * f["pieces"]):
+        return {**f, "why": "cut" if fits >= 2 else "score"}
+    off = [d for d in f["detail"] if abs(d[2]) > subs_fit.NEAR and d[1] - d[0] >= 0.1]
+    if len(off) > (1 if f["pieces"] >= 6 else 0) or any(there >= 0.6 and here < 0.4 for here, there, _ in off):
+        return {**f, "why": "cut"}
+    return _settled(f)
 
 
-def best_offset(cues, a: float, ref: Ref, max_shift: float = MAX_SHIFT, npeaks: int = 3,
-                min_dur: float = 20.0) -> tuple[float, float]:
-    """For one scale: vote on b = onset - a*cue_start, refine the top peaks. -> (b, score)."""
-    if not ref.onsets:
-        return 0.0, 0.0
-    votes: Counter = Counter()
-    onsets = ref.onsets
-    for s, *_ in cues:
-        x = a * s
-        if x < ref.lo - max_shift or x > ref.hi + max_shift:
-            continue
-        i = bisect.bisect_left(onsets, x - max_shift)
-        j = bisect.bisect_right(onsets, x + max_shift)
-        for o in onsets[i:j]:
-            votes[int((o - x + max_shift) / BIN)] += 1
-    if not votes:
-        return 0.0, 0.0
-    smooth = {k: votes.get(k - 1, 0) + votes[k] + votes.get(k + 1, 0) for k in votes}
-    peaks: list[int] = []
-    for k in sorted(smooth, key=smooth.get, reverse=True):
-        if all(abs(k - p) > 3 for p in peaks):
-            peaks.append(k)
-        if len(peaks) >= npeaks:
-            break
-    best = (0.0, -1.0)
-    for k in peaks:
-        b0 = (k + 0.5) * BIN - max_shift
-        for step in range(-8, 9):
-            b = b0 + step * 0.05
-            sc, _ = overlap_score(cues, a, b, ref, min_dur)
-            if sc > best[1]:
-                best = (b, sc)
-    return best
+def verdict_audio(f: dict, first: bool = False) -> dict:
+    """The same against sampled speech, a rough reference (music and noise count as speech): the offset must
+    stand out among all others and each window, on its own, must point to it. ``first``: only the first
+    batch was heard, so all of it has to agree closely. Also ``why`` = unsure: fits, but not provably."""
+    f = {**f, "status": "rejected"}
+    if f["why"] == "blind" or f["pieces"] < 2:
+        return {**f, "why": "blind"}
+    n = f["pieces"]
+    near = sum(1 for d in f["detail"] if abs(d[2]) <= (0.4 if first else subs_fit.NEAR))
+    off = sum(1 for d in f["detail"] if abs(d[2]) > subs_fit.NEAR and d[1] - d[0] >= 0.1)
+    peak = f["peak"]
+    if first:
+        return _settled(f) if n >= 3 and near == n and peak >= PEAK_AUDIO else f
+    if near >= 3 and near >= 0.6 * n and off <= (1 if near >= 5 else 0) and peak >= PEAK_AUDIO:
+        return _settled(f)
+    if n >= 4 and near == n and peak >= 3.5 and f["score"] >= 0.4:
+        return _settled(f)
+    if near >= 2 and not off and peak >= 3.5:
+        return {**f, "why": "unsure"}
+    return {**f, "why": "cut" if near >= 2 and peak >= PEAK_AUDIO else "score"}
 
 
-def fit_single(cues, ref: Ref, thresh: float, scales=SCALES) -> dict:
-    """Global fit against one reference region (a sidecar / embedded subtitle)."""
-    ident, _ = overlap_score(cues, 1.0, 0.0, ref)
-    best = (1.0, 0.0, -1.0)
-    for a in scales:
-        b, sc = best_offset(cues, a, ref)
-        if sc > best[2] + 1e-9:
-            best = (a, b, sc)
-    return _decide(best, ident, thresh)
+def fit_single(cues, ref: Ref, thresh: float = THRESH_SUB) -> dict:
+    """Fit against one reference covering the film (a sidecar / embedded subtitle)."""
+    return verdict_sub(subs_fit.fit(cues, [ref], thresh, True), thresh)
 
 
-def _decide(best, ident, thresh, agree=None) -> dict:
-    a, b, sc = best
-    res = {"scale": a, "offset": b, "score": round(sc, 3), "identity": round(ident, 3)}
-    if agree is not None:
-        res["agree"] = agree
-    if sc < thresh:
-        res["status"] = "rejected"
-    elif ident >= thresh and sc - ident < 0.1:
-        res.update(status="in_sync", scale=1.0, offset=0.0, score=round(ident, 3))
-    elif abs(a - 1) < 1e-6 and abs(b) < 0.15:
-        res["status"] = "in_sync"
-    else:
-        res["status"] = "adapted"
-    return res
-
-
-def combine_windows(per_window: list[dict], thresh: float, tol: float = WIN_AGREE) -> tuple | None:
-    """per_window: [{a: (b, score)}] (windows with enough data). Choose the (a, b) that most
-    windows agree on. -> (a, b, agree, valid) or None when no windows had data."""
-    valid = [w for w in per_window if w]
-    if not valid:
-        return None
-    best = None
-    for a in SCALES:
-        good = [(w[a][0], w[a][1]) for w in valid if a in w and w[a][1] >= thresh]
-        for b0, _ in good:
-            grp = [(b, s) for b, s in good if abs(b - b0) <= tol]
-            key = (len(grp), sum(s for _, s in grp) / len(grp))
-            if best is None or key > best[0]:
-                best = (key, a, sum(b for b, _ in grp) / len(grp))
-    if best is None:
-        return None
-    return best[1], best[2], best[0][0], len(valid)
-
-
-def fit_windows(cues, refs: list[Ref], thresh: float) -> dict:
-    """Fit against speech sampled in separate windows; the model must hold in most of them."""
-    per_window = []
-    for ref in refs:
-        # a loud score reads as wall-to-wall "speech" (0.9+ on a real film): no timing information
-        if len(ref.onsets) < 8 or ref.density() >= 0.85:
-            per_window.append({})
-            continue
-        w = {}
-        for a in SCALES:
-            w[a] = best_offset(cues, a, ref, min_dur=8.0)
-        per_window.append(w)
-    comb = combine_windows(per_window, thresh)
-    if comb is None:
-        return {"status": "rejected", "score": 0.0, "identity": 0.0, "scale": 1.0, "offset": 0.0}
-    a, b, agree, valid = comb
-    scores, ident = [], []
-    for ref in refs:
-        if len(ref.onsets) < 8:
-            continue
-        scores.append(overlap_score(cues, a, b, ref, 8.0)[0])
-        ident.append(overlap_score(cues, 1.0, 0.0, ref, 8.0)[0])
-    sc = sum(scores) / len(scores) if scores else 0.0
-    idn = sum(ident) / len(ident) if ident else 0.0
-    res = _decide((a, b, sc), idn, thresh, agree)
-    if agree < 2 or agree < 0.5 * valid:
-        res["status"] = "rejected"  # windows disagree: another cut
-    return res
+def fit_windows(cues, refs: list[Ref], first: bool = False) -> dict:
+    """Fit against speech sampled in separate windows; it must hold in each of them."""
+    return verdict_audio(subs_fit.fit(cues, refs, 0.3, False), first)
 
 
 def window_starts(duration: float, n: int = WIN_COUNT, length: int = WIN_LEN) -> list[float]:
@@ -437,7 +342,7 @@ class Cand:
     hash_match: bool = False
     lang: str = ""
     name: str = ""
-    data: dict = field(default_factory=dict)
+    data: dict = field(default_factory=dict)      # what the provider says about it (see subs_match)
     score: float = 0.0
 
 
@@ -446,7 +351,7 @@ def rank_candidates(cands: list[Cand], release: str, fps: float = 0.0) -> list[C
         c.score = (1000 * c.hash_match + 100 * release_sim(c.release, release)
                    + (5 if fps and c.fps and abs(fps - c.fps) < 0.02 else 0)
                    + 3 * min(c.downloads, 10000) / 10000
-                   - 400 * c.hi - 600 * c.forced)
+                   - 400 * c.hi - 600 * c.forced - 50 * bool(c.data.get("machine")))
     return sorted(cands, key=lambda c: -c.score)
 
 
@@ -459,6 +364,9 @@ class Video:
     season: int | None = None
     episode: int | None = None
     release: str = ""
+    tmdb_id: str = ""
+    absolute: bool = False      # the show's episodes are numbered straight through its seasons
+    titles: tuple = ()          # other names of it
     duration: float = 0.0
     fps: float = 0.0
     size: int = 0
@@ -466,7 +374,7 @@ class Video:
 
     def meta(self) -> dict:
         return {k: getattr(self, k) for k in ("path", "title", "year", "imdb_id", "season",
-                                              "episode", "release")}
+                                              "episode", "release", "tmdb_id")}
 
 
 def sha(path: str) -> str:
@@ -502,13 +410,13 @@ async def probe(path: str) -> dict:
         return {}
     try:
         rc, out, _ = await _run(["ffprobe", "-v", "error", "-show_entries",
-                                 "format=duration:stream=index,codec_type,codec_name,r_frame_rate"
+                                 "format=duration:stream=index,codec_type,codec_name,r_frame_rate,channels"
                                  ":stream_tags=language", "-of", "json", path], 60)
         info = json.loads(out or b"{}")
     except Exception as err:
         log.debug("ffprobe %s: %s", path, err)
         return {}
-    res = {"duration": 0.0, "fps": 0.0, "audio": [], "subs": []}
+    res = {"duration": 0.0, "fps": 0.0, "audio": [], "channels": [], "subs": []}
     with contextlib.suppress(KeyError, TypeError, ValueError):
         res["duration"] = float(info["format"]["duration"])
     n_sub = 0
@@ -522,6 +430,7 @@ async def probe(path: str) -> dict:
                 res["fps"] = float(a) / float(b or 1)
         elif kind == "audio":
             res["audio"].append(lang)
+            res["channels"].append(s.get("channels") or 0)
         elif kind == "subtitle":
             if s.get("codec_name") in ("subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"):
                 res["subs"].append((n_sub, s["codec_name"], lang))
@@ -537,21 +446,69 @@ async def extract_embedded(path: str, idx: int) -> str:
     return decode_text(out)
 
 
-async def sample_speech(path: str, duration: float, lock: asyncio.Lock) -> list[Ref]:
-    """Speech activity in ~6 windows of 3 min (input seeking: only those parts are read)."""
-    refs = []
-    async with lock:
-        for w in window_starts(duration):
-            try:
-                _, _, err = await _run(
-                    ["ffmpeg", "-nostdin", "-hide_banner", "-ss", f"{w:.2f}", "-t", str(WIN_LEN), "-i",
-                     path, "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-af",
-                     "silencedetect=noise=-30dB:d=0.3", "-f", "null", "-"], 90)
-            except asyncio.TimeoutError:
-                log.debug("speech window at %.0fs timed out", w)
-                continue
-            refs.append(Ref(speech_from_silence(err, WIN_LEN, w), w, w + WIN_LEN))
-    return refs
+async def sample_window(path: str, start: float, center: bool) -> list[tuple[float, float]] | None:
+    """Speech in WIN_LEN seconds of the first audio track (input seeking: only that part is read).
+    Films keep the dialogue in the centre channel, away from most of the music. The sound is reduced to
+    8 kHz mono before the silence detector, which otherwise costs more than the decoding."""
+    mix = "pan=mono|c0=FC,aresample=8000" if center else "aresample=8000:ochl=mono"
+    try:
+        rc, _, err = await _run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-ss", f"{start:.2f}", "-t", str(WIN_LEN), "-i", path,
+             "-map", "0:a:0", "-vn", "-sn", "-af", f"{mix},{SPEECH_FILTER}", "-f", "null", "-"], 120)
+    except asyncio.TimeoutError:
+        log.debug("speech window at %.0fs timed out", start)
+        return None
+    if rc != 0:
+        log.debug("speech window at %.0fs: %s", start, err.strip()[-200:])
+        return None
+    return speech_from_silence(err, WIN_LEN, start)
+
+
+class Speech:
+    """Speech windows of one video, decoded a batch at a time and remembered."""
+
+    def __init__(self, path: str, duration: float, store: subs_ref.RefStore, known: dict | None = None,
+                 center=True, width: int = 3):
+        self.path, self.store, self.center = path, store, center
+        self.width = asyncio.Semaphore(width)
+        self.starts = window_starts(duration)
+        self.found: dict[str, list] = dict(known or {})
+        self.lock = asyncio.Lock()
+
+    def batches(self) -> list[list[int]]:
+        out = [[i for i in b if i < len(self.starts)] for b in WIN_BATCHES]
+        return [b for b in out if b]
+
+    def ready(self, upto: int) -> bool:
+        return all(str(i) in self.found for b in self.batches()[:upto] for i in b)
+
+    async def sample(self, upto: int, on_window=None) -> list[Ref]:
+        """The windows of the first ``upto`` batches."""
+        async with self.lock:
+            want = [i for b in self.batches()[:upto] for i in b]
+            todo = [i for i in want if str(i) not in self.found]
+            if todo:
+                left = [len(todo)]
+                if on_window:
+                    on_window(len(want) - left[0], len(want))
+
+                async def one(i):
+                    async with self.width:
+                        iv = await sample_window(self.path, self.starts[i], self.center)
+                    if iv is not None:
+                        self.found[str(i)] = [[round(a, 2), round(b, 2)] for a, b in iv]
+                    left[0] -= 1
+                    if on_window:
+                        on_window(len(want) - left[0], len(want))
+                tasks = [asyncio.ensure_future(one(i)) for i in todo]
+                try:
+                    await asyncio.gather(*tasks)
+                finally:
+                    for t in tasks:
+                        t.cancel()
+                await asyncio.to_thread(self.store.save, self.path, audio=self.found)
+        return [Ref([tuple(x) for x in self.found[str(i)]], self.starts[i], self.starts[i] + WIN_LEN)
+                for i in want if str(i) in self.found]
 
 
 # --------------------------------------------------------------------------- providers
@@ -560,8 +517,12 @@ def _imdb_num(imdb: str) -> str:
     return re.sub(r"\D", "", imdb or "")
 
 
+class QuotaError(RuntimeError):
+    """No downloads left today."""
+
+
 class Providers:
-    """The three online sources; every call may raise, the caller moves on to the next provider."""
+    """The online sources; every call may raise, the caller moves on to the next provider."""
 
     def __init__(self, cfg: dict, store, lang: str):
         self.store = store
@@ -584,20 +545,22 @@ class Providers:
             await self.session.close()
 
     async def search(self, v: Video, lang: str | None = None) -> list[Cand]:
-        out: list[Cand] = []
+        """Every configured provider, side by side."""
         lang = lang or self.lang
-        for name, fn in (("opensubtitles", self._os_search), ("subdl", self._subdl_search)):
-            if name not in self.configured():
-                continue
+
+        async def one(name, fn):
             try:
                 got = await fn(v, lang)
-                for c in got:
-                    c.lang = lang
-                log.debug("%s: %d candidates for %s", name, len(got), Path(v.path).name)
-                out += got
             except Exception as err:
-                log.warning("subtitles: %s search failed: %s", name, err)
-        return out
+                log.warning("subtitles: %s search failed: %s", name, err or type(err).__name__)
+                return []
+            for c in got:
+                c.lang = lang
+            log.debug("%s: %d candidates for %s", name, len(got), Path(v.path).name)
+            return got
+        fns = {"opensubtitles": self._os_search, "subdl": self._subdl_search}
+        found = await asyncio.gather(*(one(n, fns[n]) for n in self.configured()))
+        return [c for part in found for c in part]
 
     async def download(self, c: Cand) -> bytes:
         fn = {"opensubtitles": self._os_download, "subdl": self._subdl_download}[c.provider]
@@ -612,9 +575,30 @@ class Providers:
 
     OS = "https://api.opensubtitles.com/api/v1"
 
+    def os_quota(self) -> dict:
+        """{limit, remaining, reset, until}: what we know of today's OpenSubtitles downloads."""
+        q = self.store.get(QUOTA_KEY) or {}
+        now = time.time()
+        limit = q.get("limit") or OS_FREE_LIMIT
+        remaining = q.get("remaining")
+        if remaining is None or now >= (q.get("reset") or 0):
+            remaining = limit
+        until = q.get("until") or 0
+        if now < until:
+            remaining = 0
+        return {"limit": limit, "remaining": max(0, remaining), "reset": q.get("reset") or until, "until": until}
+
+    def os_left(self, prio: int = MANUAL) -> int:
+        """Downloads a job of this urgency may still spend today. Retries and the scan leave some for
+        new films and for the app; what is left in the last hour before the reset is free for all."""
+        q = self.os_quota()
+        keep = {RETRY: 2, SCAN: max(3, q["limit"] // 4)}.get(prio, 0)
+        if 0 < q["reset"] - time.time() < 3600:
+            keep = 0
+        return max(0, q["remaining"] - keep)
+
     def os_quota_left(self) -> bool:
-        q = self.store.get("media.subs.quota.opensubtitles") or {}
-        return time.time() >= q.get("until", 0)
+        return self.os_left() > 0
 
     def _os_headers(self) -> dict:
         h = {"Api-Key": self.os_key, "Content-Type": "application/json", "Accept": "application/json"}
@@ -628,10 +612,15 @@ class Providers:
         async with self.session.post(f"{self.OS}/login", headers=self._os_headers(),
                                      json={"username": self.os_user, "password": self.os_pass}) as r:
             r.raise_for_status()
-            self._token = (await r.json(content_type=None)).get("token")
+            d = await r.json(content_type=None)
+            self._token = d.get("token")
+            limit = (d.get("user") or {}).get("allowed_downloads")
+            if isinstance(limit, int) and limit > 0 and limit != self.os_quota()["limit"]:
+                q = self.store.get(QUOTA_KEY) or {}
+                self.store.set(QUOTA_KEY, {**q, "limit": limit, "remaining": None})
 
     async def _os_json(self, method: str, path: str, **kw) -> dict:
-        for attempt in (0, 1):
+        for attempt in (0, 1, 2):
             if not self._token and self.os_user and self.os_pass:
                 await self._os_login()
             async with self.session.request(method, f"{self.OS}{path}", headers=self._os_headers(),
@@ -640,39 +629,52 @@ class Providers:
                     self._token = None
                     if self.os_user:
                         continue
-                if r.status in (406, 429) and path == "/download":
-                    self._os_exhausted(None)
+                if r.status == 429 and attempt < 2:      # too fast, not used up
+                    await asyncio.sleep(2)
+                    continue
+                if r.status == 406 and path == "/download":
+                    d = {}
+                    with contextlib.suppress(Exception):
+                        d = await r.json(content_type=None)
+                    self._os_exhausted(d.get("reset_time_utc"))
+                    raise QuotaError(_("OpenSubtitles daily quota used up"))
                 r.raise_for_status()
                 return await r.json(content_type=None)
         return {}
 
+    @staticmethod
+    def _reset_time(reset: str | None) -> float | None:
+        with contextlib.suppress(ValueError, AttributeError):
+            t = datetime.fromisoformat(reset.replace("Z", "+00:00"))
+            return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+        return None
+
     def _os_exhausted(self, reset: str | None):
-        until = None
-        if reset:
-            with contextlib.suppress(ValueError):
-                until = datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp()
+        until = self._reset_time(reset)
         if not until or until < time.time():
             now = datetime.now(timezone.utc)
             until = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0).timestamp()
-        self.store.set("media.subs.quota.opensubtitles", {"until": until})
+        self.store.set(QUOTA_KEY, {**(self.store.get(QUOTA_KEY) or {}), "until": until, "reset": until, "remaining": 0})
         log.info("OpenSubtitles download quota used up; pausing until %s",
                  datetime.fromtimestamp(until).isoformat(timespec="minutes"))
 
     async def _os_search(self, v: Video, lang: str) -> list[Cand]:
-        params = {"languages": lang}
+        imdb, tmdb = _imdb_num(v.imdb_id), _imdb_num(v.tmdb_id)
+        episode = v.season is not None and v.episode is not None
+        base = {"languages": lang}
         if v.hash:
-            params["moviehash"] = v.hash
-        imdb = _imdb_num(v.imdb_id)
-        if v.season is not None and v.episode is not None:
-            params["season_number"], params["episode_number"] = v.season, v.episode
-            if imdb:
-                params["parent_imdb_id"] = imdb
-        elif imdb:
-            params["imdb_id"] = imdb
-        if not imdb and v.title:
-            params["query"] = v.title
-            if v.year:
-                params["year"] = v.year
+            base["moviehash"] = v.hash
+        if episode:
+            base["season_number"], base["episode_number"] = v.season, v.episode
+        got = []
+        if imdb or tmdb:
+            key = "imdb_id" if imdb else "tmdb_id"
+            got = await self._os_query({**base, f"parent_{key}" if episode else key: imdb or tmdb})
+        if not got and v.title:
+            got = await self._os_query({**base, "query": v.title, **({"year": v.year} if v.year and not episode else {})})
+        return got
+
+    async def _os_query(self, params: dict) -> list[Cand]:
         data = await self._os_json("GET", "/subtitles", params=dict(sorted(params.items())))
         out = []
         for it in data.get("data", []):
@@ -680,20 +682,34 @@ class Providers:
             files = a.get("files") or []
             if not files:
                 continue
+            f = a.get("feature_details") or {}
+            about = {"type": str(f.get("feature_type") or "").lower(), "title": f.get("title") or f.get("movie_name"),
+                     "year": f.get("year"), "imdb_id": f.get("imdb_id"), "tmdb_id": f.get("tmdb_id"),
+                     "season": f.get("season_number"), "episode": f.get("episode_number"),
+                     "parent_imdb_id": f.get("parent_imdb_id"), "parent_tmdb_id": f.get("parent_tmdb_id"),
+                     "parts": a.get("nb_cd") or len(files),
+                     "machine": bool(a.get("ai_translated") or a.get("machine_translated"))}
             out.append(Cand("opensubtitles", str(files[0].get("file_id")),
                             release=a.get("release") or "", name=files[0].get("file_name") or "",
                             fps=float(a.get("fps") or 0),
                             hi=bool(a.get("hearing_impaired")), forced=bool(a.get("foreign_parts_only")),
                             downloads=int(a.get("download_count") or 0),
-                            hash_match=bool(a.get("moviehash_match"))))
+                            hash_match=bool(a.get("moviehash_match")),
+                            data={k: x for k, x in about.items() if x}))
         return out
 
     async def _os_download(self, c: Cand) -> bytes:
         if not self.os_quota_left():
-            raise RuntimeError(_("OpenSubtitles daily quota used up"))
+            raise QuotaError(_("OpenSubtitles daily quota used up"))
         d = await self._os_json("POST", "/download", json={"file_id": int(c.id), "sub_format": "srt"})
-        if d.get("remaining") == 0:
-            self._os_exhausted(d.get("reset_time_utc"))
+        left = d.get("remaining")
+        if isinstance(left, int):
+            old, used = self.os_quota(), d.get("requests")
+            limit = used + left if isinstance(used, int) and used > 0 and left >= 0 else old["limit"]
+            reset = self._reset_time(d.get("reset_time_utc")) or time.time() + 86400
+            self.store.set(QUOTA_KEY, {"limit": limit, "remaining": max(0, left), "reset": reset})
+            if left <= 0:
+                self._os_exhausted(d.get("reset_time_utc"))
         if not d.get("link"):
             raise RuntimeError(d.get("message") or _("no download link"))
         return await self._get(d["link"])
@@ -706,6 +722,8 @@ class Providers:
                   "type": "tv" if v.season is not None else "movie"}
         if imdb:
             params["imdb_id"] = f"tt{imdb}"
+        elif v.tmdb_id:
+            params["tmdb_id"] = _imdb_num(v.tmdb_id)
         elif v.title:
             params["film_name"] = v.title
             if v.year:
@@ -724,7 +742,9 @@ class Providers:
             if it.get("url"):
                 out.append(Cand("subdl", it["url"], release=it.get("release_name") or it.get("name") or "",
                                 name=it.get("name") or "", hi=bool(it.get("hi")),
-                                downloads=int(it.get("downloads") or it.get("download_count") or 0)))
+                                downloads=int(it.get("downloads") or it.get("download_count") or 0),
+                                data={k: it[k] for k in ("season", "episode") if it.get(k)}
+                                if not it.get("full_season") else {"pack": True}))
         return out
 
     async def _subdl_download(self, c: Cand) -> bytes:
@@ -746,10 +766,12 @@ class Subtitles:
         self.series_dir = cfg.get("series_dir", "")
         self.cfg = c
         self.providers = Providers(c, self.store, self.lang)
-        self._job_lock = asyncio.Lock()
-        self._ffmpeg_lock = asyncio.Lock()
+        self.queue = JobQueue()
         self._running: set[str] = set()
+        self.progress: dict[str, dict] = {}      # what each queued or running job is doing (memory only)
+        self._probes: OrderedDict = OrderedDict()
         dd = getattr(self.hub, "data_dir", None)
+        self.refs = subs_ref.RefStore(dd)
         self.orig_dir = Path(dd) / "subs-orig" if dd else None
         self._tsession: aiohttp.ClientSession | None = None
         self._translators: dict[str, object] = {}
@@ -808,6 +830,31 @@ class Subtitles:
         self.store.set(f"media.subs.{sha(v.path)}", st)
         return st
 
+    def view(self, path: str) -> dict | None:
+        """The state for the app: with the live progress, and without a "running" left by a restart."""
+        st = self.state(path)
+        if path in self._running:
+            return {**(st or {"path": path, "status": "searching"}), "progress": self._progress(path)}
+        if not st:
+            return None
+        if st.get("status") == "searching":
+            st = {**st, "status": "none"}
+        if (st.get("job") or {}).get("phase") == "running":
+            st = {**st, "job": {**st["job"], "phase": "done", "ok": False,
+                                "message": _("interrupted by a restart: try again")}}
+        return st
+
+    def _progress(self, path: str) -> dict:
+        p = dict(self.progress.get(path) or {"stage": "wait"})
+        p["seconds"] = int(time.time() - p.pop("since", time.time()))
+        return p
+
+    def _stage(self, v: Video, stage: str, **kw) -> None:
+        """stage: wait | search | download | reference | audio | check | write | translate"""
+        p = self.progress.get(v.path) or {"since": time.time()}
+        keep = {k: p[k] for k in ("since", "kind", "try", "tries") if k in p}
+        self.progress[v.path] = {**keep, "stage": stage, **kw}
+
     def allowed(self, path: str) -> bool:
         return any(_is_within(path, r) for r in (self.movies_dir, self.series_dir))
 
@@ -841,29 +888,76 @@ class Subtitles:
 
     def spawn(self, v: Video, check_audio=False, manual=False):
         if v.path in self._running:
+            if manual:
+                self.queue.promote(v.path)
             return
         self._running.add(v.path)
         self._set(v, status="searching", message="", checked_at=time.time())
-        self.hub.spawn(self._guard(v, check_audio, manual), "subtitles")
+        if manual:
+            self._job(v, kind="auto", phase="running", message="")
+        else:       # a restart in the middle must not lose it
+            self._add_pending(v, time.time() + 600, check=check_audio)
+        self._begin(v, "auto")
+        self.hub.spawn(self._guard(v, check_audio, MANUAL if manual else IMPORT), "subtitles")
 
-    async def _guard(self, v: Video, check_audio: bool, manual: bool):
+    def _begin(self, v: Video, kind: str) -> None:
+        self.progress[v.path] = {"kind": kind, "stage": "wait", "since": time.time()}
+
+    def _end(self, v: Video) -> None:
+        self._running.discard(v.path)
+        self.progress.pop(v.path, None)
+
+    def _slot(self, v: Video, prio: int):
+        return self.queue.slot(prio, v.path, lambda label: self._stage(v, "wait", behind=Path(label).stem))
+
+    async def _guard(self, v: Video, check_audio: bool, prio: int):
+        before = self.state(v.path)
         try:
-            async with self._job_lock:
-                await self.fetch(v, check_audio=check_audio, manual=manual)
+            async with self._slot(v, prio) as job:
+                st = await self.fetch(v, check_audio=check_audio, prio=prio, job=job)
+        except Preempted:
+            log.info("subtitles: %s gives way to a more urgent job", Path(v.path).name)
+            self._add_pending(v, time.time() + 300)
+            self._restore_state(v, before)
+        except asyncio.CancelledError:      # the plugin stops
+            self._restore_state(v, before)
+            raise
         except Exception as err:
             log.exception("subtitle job for %s failed", v.path)
-            self._set(v, status="error", message=str(err), checked_at=time.time())
+            st = self._set(v, status="error", message=str(err) or type(err).__name__, checked_at=time.time())
+            if prio == MANUAL:
+                self._job(v, phase="done", ok=False, message=st["message"])
+        else:
+            if prio == MANUAL:
+                self._job(v, phase="done", ok=st.get("status") in OK_STATUS, outcome=st.get("status"),
+                          offset=st.get("offset"), message=st.get("message") or st.get("search_message") or "")
         finally:
-            self._running.discard(v.path)
+            self._end(v)
+
+    def _restore_state(self, v: Video, before: dict | None) -> None:
+        """An interrupted search leaves no trace, except the candidates it has already ruled out."""
+        now = self.state(v.path) or {}
+        if now.get("status") != "searching":
+            return
+        if before is None and not now.get("rejected"):
+            self.store.delete(f"media.subs.{sha(v.path)}")
+            return
+        keep = {k: now[k] for k in ("rejected", "options") if k in now}
+        st = {**(before or {"path": v.path, "status": "none"}), **keep}
+        if st.get("status") == "searching":
+            st["status"] = "none"
+        self.store.set(f"media.subs.{sha(v.path)}", st)
 
     # -- retries ----------------------------------------------------------------------
 
     def _pending(self) -> dict:
         return self.store.get("media.subs.pending") or {}
 
-    def _add_pending(self, v: Video):
+    def _add_pending(self, v: Video, again: float, check: bool | None = None):
         p = self._pending()
-        p.setdefault(sha(v.path), {**v.meta(), "since": time.time()})
+        old = p.get(sha(v.path)) or {}
+        p[sha(v.path)] = {**v.meta(), "since": old.get("since") or time.time(), "next": again,
+                          "check": bool(old.get("check") if check is None else check)}
         self.store.set("media.subs.pending", p)
 
     def _drop_pending(self, v: Video):
@@ -872,21 +966,24 @@ class Subtitles:
             self.store.set("media.subs.pending", p)
 
     async def retry(self):
+        """Called every few minutes: look again for the videos whose time has come."""
         if not self.enabled:
             return
         for key, m in list(self._pending().items()):
-            if time.time() - m.get("since", 0) > RETRY_DAYS * 86400 or not os.path.exists(m["path"]):
+            if (time.time() - m.get("since", 0) > RETRY_DAYS * 86400
+                    or not await asyncio.to_thread(os.path.exists, m["path"])):
                 p = self._pending()
                 p.pop(key, None)
                 self.store.set("media.subs.pending", p)
                 continue
-            v = Video(**{k: m.get(k) for k in ("path", "title", "year", "imdb_id", "season",
-                                               "episode", "release")})
-            v.title, v.imdb_id, v.release = v.title or "", v.imdb_id or "", v.release or ""
-            if v.path in self._running:
+            if m.get("next", 0) > time.time() or m["path"] in self._running:
                 continue
+            v = Video(**{k: m.get(k) for k in Video(m["path"]).meta()})
+            v.title, v.imdb_id, v.release, v.tmdb_id = v.title or "", v.imdb_id or "", v.release or "", v.tmdb_id or ""
+            self._add_pending(v, time.time() + RETRY_EVERY)
             self._running.add(v.path)
-            await self._guard(v, False, False)
+            self._begin(v, "auto")
+            await self._guard(v, bool(m.get("check")), RETRY)
 
     # -- the job ------------------------------------------------------------------------
 
@@ -931,28 +1028,105 @@ class Subtitles:
                 return False
         return True
 
+    async def probe(self, path: str) -> dict:
+        """ffprobe takes seconds on a Pi: remembered while the file stays the same."""
+        try:
+            st = await asyncio.to_thread(os.stat, path)
+        except OSError:
+            return {}
+        key = (path, st.st_size, st.st_mtime)
+        if key not in self._probes:
+            info = await probe(path)
+            if not info:
+                return {}
+            self._probes[key] = info
+            while len(self._probes) > 64:
+                self._probes.popitem(last=False)
+        return self._probes[key]
+
     async def prepare(self, v: Video):
-        """Duration / frame rate (ffprobe), size and OpenSubtitles hash of the video."""
+        """Duration / frame rate (ffprobe), size, OpenSubtitles hash, and who this is in the library."""
         if v.duration and v.hash:
             return
-        info = await probe(v.path)
-        v.duration, v.fps = info.get("duration", 0.0), info.get("fps", 0.0)
-        with contextlib.suppress(OSError):
-            v.size = await asyncio.to_thread(os.path.getsize, v.path)
-            v.hash = await asyncio.to_thread(osdb_hash, v.path)
 
-    async def fetch(self, v: Video, check_audio=False, manual=False, scan=False) -> dict:
+        def look():
+            with contextlib.suppress(OSError):
+                v.size = os.path.getsize(v.path)
+                v.hash = osdb_hash(v.path)
+            self._identify(v)
+        info, _done = await asyncio.gather(self.probe(v.path), asyncio.to_thread(look))
+        v.duration, v.fps = info.get("duration", 0.0), info.get("fps", 0.0)
+
+    def _identify(self, v: Video) -> None:
+        """Ids from the library's own match: searching by id instead of by name is what keeps
+        "Hannah Montana: The Movie" out of the results for a Naruto film (thread)."""
+        ups = [v.path, *map(str, Path(v.path).parents)][:4]
+        marks = ",".join("?" * len(ups))
+        table = "media_lib_shows" if v.season is not None else "media_lib_movies"
+        try:
+            rows = self.store.query(f"SELECT path, title, year, meta_id FROM {table} WHERE path IN ({marks})", tuple(ups))
+        except Exception:       # no library (yet)
+            return
+        if not rows:
+            return
+        r = max(rows, key=lambda x: len(x["path"]))
+        kind, _sep, num = str(r["meta_id"] or "").rpartition(":")
+        if kind == "tmdb" and num.isdigit():
+            v.tmdb_id = v.tmdb_id or num
+        elif not kind and num.startswith("tt"):
+            v.imdb_id = v.imdb_id or num
+        v.titles = tuple(t for t in (r["title"], *v.titles) if t and t != v.title)
+        v.title = v.title or r["title"] or ""
+        if v.season is not None:
+            first = {e["season"]: (e["lo"], e["hi"]) for e in self.store.query(
+                "SELECT season, min(episode) lo, max(episode) hi FROM media_lib_episodes "
+                "WHERE show_path=? AND season>0 GROUP BY season", (r["path"],))}
+            later = [s for s in first if s > 1]
+            v.absolute = (any(s - 1 in first and first[s][0] == first[s - 1][1] + 1 for s in later)
+                          and all(first[s][0] > 1 for s in later))
+
+    async def candidates(self, v: Video, lang: str | None = None) -> tuple[list[Cand], int]:
+        """(worth a download, best first; how many were for something else)."""
+        found = await self.providers.search(v, lang)
+        good = []
+        for c in found:
+            c.data["why"] = subs_match.mismatch(v, c)
+            if not c.data["why"]:
+                good.append(c)
+        if len(good) < len(found):
+            log.info("subtitles: %s: %d of %d results are for something else (%s)", Path(v.path).name,
+                     len(found) - len(good), len(found),
+                     ", ".join(sorted({c.data["why"] for c in found if c.data["why"]})))
+        return rank_candidates(good, v.release or Path(v.path).stem, v.fps), len(found) - len(good)
+
+    async def raw(self, c: Cand) -> bytes:
+        """The downloaded file; one we already have is not paid for twice."""
+        data = await asyncio.to_thread(self.refs.download, c.provider, c.id)
+        if data is None:
+            data = await self.providers.download(c)
+            await asyncio.to_thread(self.refs.keep_download, c.provider, c.id, data)
+        return data
+
+    async def _affordable(self, c: Cand, prio: int) -> bool:
+        return (c.provider != "opensubtitles" or self.providers.os_left(prio) > 0
+                or await asyncio.to_thread(self.refs.download, c.provider, c.id) is not None)
+
+    async def fetch(self, v: Video, check_audio=False, prio: int = IMPORT, job=None) -> dict:
         now = time.time
+        manual, scan = prio == MANUAL, prio == SCAN
+        uncut = job.uncut if job else contextlib.nullcontext
         target = self.target_path(v)
         old = await asyncio.to_thread(self.existing_sub, v)
         prev = self.state(v.path) or {}
         ours = await asyncio.to_thread(self._ours, prev, old, target)
         translated = ours and bool(prev.get("translated"))  # a machine translation: keep looking
         if old and not ours:
+            self._drop_pending(v)
             return self._set(v, status="found", provider="", message=_("a subtitle already exists"),
                              checked_at=now(), written=False, translated=None)
-        info = await probe(v.path)
-        v.duration, v.fps = info.get("duration", 0.0), info.get("fps", 0.0)
+        self._stage(v, "search")
+        await self.prepare(v)
+        info = await self.probe(v.path)
         if check_audio and not manual and self.lang in info.get("audio", []):
             self._drop_pending(v)
             return self._set(v, status="skipped", message=_("audio already has the language"),
@@ -961,66 +1135,118 @@ class Subtitles:
             self._drop_pending(v)
             return self._set(v, status="skipped", message=_("an embedded subtitle has the language"),
                              checked_at=now())
-        with contextlib.suppress(OSError):
-            v.size = await asyncio.to_thread(os.path.getsize, v.path)
-            v.hash = await asyncio.to_thread(osdb_hash, v.path)
         if not translated:
             self._set(v, status="searching", message="", checked_at=now())
 
+        miss = lambda msg, **kw: self._miss(v, msg, keep=translated, scan=scan, **kw)  # noqa: E731
         if not self.providers.configured():
-            return self._miss(v, _("add an OpenSubtitles or SubDL API key in Settings → Media"),
-                              keep=translated, scan=scan)
-        cands = rank_candidates(await self.providers.search(v), v.release or Path(v.path).stem, v.fps)
+            return miss(_("add an OpenSubtitles or SubDL API key in Settings → Media"))
+        cands, others = await self.candidates(v)
         if not cands:
-            return self._miss(v, _("no subtitles found online"), keep=translated, scan=scan)
-        ref_cache: dict = {}
-        tried, last = 0, _("no candidate passed the checks")
+            return miss(_("only subtitles for other films or versions were found") if others
+                        else _("no subtitles found online"))
         rejected = set(prev.get("rejected") or [])
-        for c in cands:
+        fresh = [c for c in cands if f"{c.provider}:{c.id}" not in rejected]
+        if not fresh:
+            return miss(_("nothing new since the last search"))
+        payable = [c for c in fresh if await self._affordable(c, prio)]
+        if not payable:
+            return miss(self._quota_text(), blocked=True)
+        # the reference takes the longest: have it ready while the first candidate downloads
+        cache: dict = {"hurry": prio <= IMPORT}
+        ahead = asyncio.ensure_future(self._reference(v, payable[0], cache))
+        try:
+            return await self._try(v, payable, len(fresh), prio, prev, rejected, cache, miss, uncut, bool(old))
+        finally:
+            ahead.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await ahead
+
+    async def _try(self, v, payable, fresh, prio, prev, rejected, cache, miss, uncut, had_file) -> dict:
+        """Download and check candidates, best first, until one passes."""
+        last, tried, blocked, blind = _("no candidate passed the checks"), 0, False, False
+        options = [o for o in prev.get("options") or [] if isinstance(o, dict)]
+        for c in payable:
             if tried >= MAX_TRIES:
                 break
-            if f"{c.provider}:{c.id}" in rejected:
-                continue
-            if c.provider == "opensubtitles" and not self.providers.os_quota_left():
+            if not await self._affordable(c, prio):
+                blocked = True
                 continue
             tried += 1
+            self.progress.get(v.path, {}).update({"try": tried, "tries": min(MAX_TRIES, len(payable))})
+            self._stage(v, "download")
             try:
-                raw = await self.providers.download(c)
+                with uncut():
+                    raw = await self.raw(c)
                 srt = extract_srt(raw, v.season, v.episode)
                 if not srt:
                     last = _("download had no usable .srt")
+                    rejected.add(f"{c.provider}:{c.id}")
                     continue
-                res = await self._check(v, c, decode_text(srt), ref_cache)
+                res = await self._check(v, c, decode_text(srt), cache)
+            except Preempted:
+                raise
+            except QuotaError as err:
+                blocked, last = True, str(err)
+                continue
             except Exception as err:
-                log.warning("subtitles: %s %s failed: %s", c.provider, c.id, err)
-                last = f"{c.provider}: {err}"
+                log.warning("subtitles: %s %s failed: %s", c.provider, c.id, err or type(err).__name__)
+                last = f"{c.provider}: {err or type(err).__name__}"
                 continue
             if res.get("reject"):
                 last = res["reject"]
                 rejected.add(f"{c.provider}:{c.id}")
-                self._set(v, rejected=sorted(rejected)[-50:])
+                if res.get("choice"):
+                    options = [o for o in options if (o.get("provider"), o.get("id")) != (c.provider, c.id)]
+                    options.append({"provider": c.provider, "id": c.id, "release": c.release or c.name, "lang": self.lang,
+                                    "score": res.get("score") or 0, "why": last, "hi": c.hi})
+                    options = sorted(options, key=lambda o: -o["score"])[:KEEP_OPTIONS]
+                self._set(v, rejected=sorted(rejected)[-50:], options=options)
                 log.info("subtitles: rejected %s %s for %s: %s", c.provider, c.release,
                          Path(v.path).name, last)
+                if res.get("blind"):        # the next one could not be judged either: don't spend a download on it
+                    blind = True
+                    break
                 continue
-            digest = await self._commit(v, self.lang, res["text"], backup=bool(old))
-            status = res["status"]
-            st = self._set(v, status=status, provider=c.provider, release=c.release,
-                           score=res.get("score"), offset=round(res.get("offset", 0.0), 2),
-                           scale=round(res.get("scale", 1.0), 5), checked_at=now(), written=True,
-                           sha=digest, translated=None, message=res.get("note", ""))
-            self._drop_pending(v)
+            with contextlib.suppress(Preempted), uncut():
+                self._stage(v, "write")
+                digest = await self._commit(v, self.lang, res["text"], backup=had_file)
+                st = self._saved(v, c, res, digest)
             await self._notify(v, st)
             return st
-        return self._miss(v, last, keep=translated, scan=scan)
+        if blocked:
+            return miss(self._quota_text(), blocked=True)
+        return miss(last, blind=blind, more=max(0, fresh - tried))
 
-    def _miss(self, v: Video, msg: str, keep=False, scan=False) -> dict:
+    def _saved(self, v: Video, c: Cand, res: dict, digest: str) -> dict:
+        st = self._set(v, status=res["status"], provider=c.provider, release=c.release,
+                       score=res.get("score"), offset=round(res.get("offset", 0.0), 2),
+                       scale=round(res.get("scale", 1.0), 5), checked_at=time.time(), written=True,
+                       sha=digest, translated=None, message=res.get("note", ""), options=[],
+                       blocked_until=None, more=0, search_message="")
+        self._drop_pending(v)
+        return st
+
+    def _quota_text(self) -> str:
+        until = self.providers.os_quota()["reset"]
+        if until <= time.time():
+            return _("OpenSubtitles daily quota used up")
+        return _("OpenSubtitles daily limit reached: Casa tries again after {time}",
+                 time=datetime.fromtimestamp(until).strftime("%H:%M"))
+
+    def _miss(self, v: Video, msg: str, keep=False, scan=False, blocked=False, blind=False, more=0) -> dict:
         """No real subtitle this time. ``keep``: the file on disk is a translation, which stays (and
-        stays marked translated). ``scan``: the library scan does its own re-checks, no retry queue."""
-        if not scan:
-            self._add_pending(v)
+        stays marked translated). ``scan``: the library scan does its own re-checks, no retry queue.
+        ``blocked``: only the daily limit was in the way. ``blind``: no way to check the timing here."""
+        until = max(self.providers.os_quota()["reset"], time.time() + 900) + 60 if blocked else None
+        if blind:
+            self._drop_pending(v)
+        elif not scan:
+            self._add_pending(v, until or time.time() + RETRY_EVERY)
+        kw = {"blocked_until": until, "more": more, "checked_at": time.time()}
         if keep:
-            return self._set(v, search_message=msg, checked_at=time.time())
-        return self._set(v, status="not_found", message=msg, checked_at=time.time())
+            return self._set(v, search_message=msg, **kw)
+        return self._set(v, status="not_found", message=msg, **kw)
 
     async def _notify(self, v: Video, st: dict):
         what = v.title or Path(v.path).stem
@@ -1080,19 +1306,14 @@ class Subtitles:
     async def _check(self, v: Video, c: Cand, text: str, ref_cache: dict, lang: str | None = "",
                      force: bool = False) -> dict:
         """Validate and, if needed, re-time a candidate. ``lang``: the language it must be (default the
-        wanted one, None = don't check). ``force``: a manual pick the user insists on: keep the text as it is
-        whatever the checks say."""
-        res = await self._check_strict(v, c, text, ref_cache, self.lang if lang == "" else lang)
-        if force and res.get("reject"):
-            cues = await asyncio.to_thread(parse_srt, text)
-            if not cues:
-                return res
-            return {"status": "unverified", "scale": 1.0, "offset": 0.0, "score": None,
-                    "text": format_srt(cues), "note": _("kept as is: {why}", why=res["reject"])}
-        return res
-
-    async def _check_strict(self, v: Video, c: Cand, text: str, ref_cache: dict, lang: str | None) -> dict:
+        wanted one, None = don't check). ``force``: the user insists: keep the text as it is, unchecked."""
         cues = await asyncio.to_thread(parse_srt, text)
+        if force and cues:
+            return {"status": "unverified", "scale": 1.0, "offset": 0.0, "score": None,
+                    "text": format_srt(cues), "note": _("your choice, timing not verified")}
+        return await self._check_strict(v, c, cues, ref_cache, self.lang if lang == "" else lang)
+
+    async def _check_strict(self, v: Video, c: Cand, cues: list, ref_cache: dict, lang: str | None) -> dict:
         need = 20 if v.season is not None else 50
         if len(cues) < need:
             return {"reject": _("only {n} cues", n=len(cues))}
@@ -1100,55 +1321,74 @@ class Subtitles:
             return {"reject": _("wrong language")}
         if v.duration and cues[-1][1] > v.duration * 1.06 + 60:
             return {"reject": _("longer than the video")}
+        if v.duration and (cues[-1][1] - cues[0][0]) < 0.6 * v.duration:
+            return {"reject": _("covers too little of the runtime")}
 
         res = {"status": "unverified", "scale": 1.0, "offset": 0.0, "score": None}
         ref = await self._reference(v, c, ref_cache)
         if ref is None:
             if c.hash_match:
-                res["status"] = "in_sync"
+                res.update(status="in_sync", note=_("made for this very file"))
         else:
             kind, refs = ref
+            self._stage(v, "check")
             if kind == "audio":
-                fit = await asyncio.to_thread(fit_windows, cues, refs, THRESH_AUDIO)
+                fit = await self._fit_audio(v, cues, refs)
             else:
-                fit = await asyncio.to_thread(fit_single, cues, refs, THRESH_SUB)
+                fit = await asyncio.to_thread(fit_single, cues, refs)
             log.debug("subtitles: %s fit vs %s: %s", Path(v.path).name, kind, fit)
+            name = _("audio") if kind == "audio" else _("subtitle")
             if fit["status"] == "rejected":
-                return {"reject": _("timing doesn't match the video ({kind} score {score})",
-                                    kind=_("audio") if kind == "audio" else _("subtitle"),
-                                    score=fit["score"])}
+                why = {"blind": _("not enough clear speech to check the timing"),
+                       "unsure": _("probably right, but the speech in the video is not clear enough to be sure"),
+                       "cut": _("fits only a part of the video: made for another version")}.get(
+                    fit["why"]) or _("timing doesn't match the video ({kind} score {score})", kind=name, score=fit["score"])
+                return {"reject": why, "score": fit["score"], "blind": fit["why"] == "blind", "choice": True}
             res.update(status=fit["status"], scale=fit["scale"], offset=fit["offset"],
-                       score=fit["score"], note=_("checked against {kind}", kind=_("audio") if kind == "audio" else _("subtitle")))
+                       score=fit["score"], note=_("checked against {kind}", kind=name))
         a, b = res["scale"], res["offset"]
         if res["status"] == "adapted":
             cues = [(max(0.0, a * s + b), a * e + b, t) for s, e, t in cues if a * e + b > 0]
-        if v.duration and cues:
-            if cues[-1][1] > v.duration + 60:
-                return {"reject": _("longer than the video after alignment")}
-            if (cues[-1][1] - cues[0][0]) < 0.6 * v.duration:
-                return {"reject": _("covers too little of the runtime")}
+        if v.duration and cues and cues[-1][1] > v.duration + 60:
+            return {"reject": _("longer than the video after alignment")}
         res["text"] = format_srt(cues)
         return res
 
+    async def _fit_audio(self, v: Video, cues: list, speech: Speech) -> dict:
+        """Compare with the first windows (start, middle, end); decode the others only if in doubt."""
+        steps = len(speech.batches())
+        fit = {}
+        for upto in range(1, steps + 1):
+            if not speech.ready(upto):
+                self._stage(v, "audio")
+            refs = await speech.sample(upto, lambda n, of: self._stage(v, "audio", n=n, of=of))
+            fit = await asyncio.to_thread(fit_windows, cues, refs, upto < steps)
+            if fit["status"] != "rejected":
+                break
+        return fit
+
     async def _reference(self, v: Video, c: Cand, cache: dict):
-        """('sub', Ref) | ('audio', [Ref]) | None, cheapest first; each step is computed once per job.
+        """('sub', Ref) | ('audio', Speech) | None, cheapest first; each is found once per job.
         Sampling the audio is skipped for a moviehash match (accepted as in sync)."""
-        if "free" not in cache:
-            cache["free"] = await self._free_reference(v, cache.get("exclude"))
-        if cache["free"] or c.hash_match or not v.duration or not have_ffmpeg():
-            return cache["free"]
-        if "audio" not in cache:
-            cache["audio"] = None
-            try:
-                refs = await sample_speech(v.path, v.duration, self._ffmpeg_lock)
-                if refs:
-                    cache["audio"] = ("audio", refs)
-            except Exception as err:
-                log.debug("speech sampling failed: %s", err)
+        lock = cache.setdefault("lock", asyncio.Lock())
+        async with lock:
+            if "free" not in cache:
+                self._stage(v, "reference")
+                cache["free"] = await self._free_reference(v, cache.get("exclude"))
+            if cache["free"] or c.hash_match or not v.duration or not have_ffmpeg():
+                return cache["free"]
+            if "audio" not in cache:
+                known = await asyncio.to_thread(self.refs.load, v.path)
+                info = await self.probe(v.path)
+                speech = Speech(v.path, v.duration, self.refs, known.get("audio"),
+                                (info.get("channels") or [0])[0] in (6, 7, 8), 3 if cache.get("hurry", True) else 1)
+                cache["audio"] = ("audio", speech) if speech.starts and info.get("audio") else None
+        if cache["audio"]:
+            await cache["audio"][1].sample(1, lambda n, of: self._stage(v, "audio", n=n, of=of))
         return cache["audio"]
 
     async def _free_reference(self, v: Video, exclude: str | None = None):
-        """Sidecar subtitle in another language, else an embedded text stream (small files only).
+        """A subtitle for this very video: a sidecar in another language, else one inside the file.
         ``exclude``: the file being checked, which must not serve as its own reference."""
         for side in await asyncio.to_thread(self.other_sidecars, v, bool(exclude)):
             if exclude and os.path.abspath(side) == os.path.abspath(exclude):
@@ -1159,16 +1399,28 @@ class Subtitles:
                 continue
             if len(cues) >= 30:
                 return ("sub", Ref([(s, e) for s, e, _ in cues]))
-        if have_ffmpeg() and 0 < v.size <= EMBEDDED_MAX_BYTES:
-            subs = sorted((await probe(v.path)).get("subs", []), key=lambda s: s[2] != "en")
+        iv = await self._embedded_times(v)
+        return ("sub", Ref(iv)) if iv else None
+
+    async def _embedded_times(self, v: Video) -> list:
+        known = (await asyncio.to_thread(self.refs.load, v.path)).get("sub")
+        if known:
+            return [tuple(x) for x in known]
+        iv = []
+        if v.path.lower().endswith(".mkv"):
+            tracks = await asyncio.to_thread(mkv_index.subtitle_tracks, v.path)
+            iv = await asyncio.to_thread(subs_ref.from_index, tracks, v.duration)
+        if not iv and have_ffmpeg() and 0 < v.size <= EXTRACT_MAX_BYTES:
+            subs = sorted((await self.probe(v.path)).get("subs", []), key=lambda s: s[2] != "en")
             if subs:
                 try:
                     cues = parse_srt(await extract_embedded(v.path, subs[0][0]))
-                    if len(cues) >= 30:
-                        return ("sub", Ref([(s, e) for s, e, _ in cues]))
+                    iv = [(s, e) for s, e, _ in cues] if len(cues) >= 30 else []
                 except Exception as err:
                     log.debug("embedded subtitle extraction failed: %s", err)
-        return None
+        if iv:
+            await asyncio.to_thread(lambda: self.refs.save(v.path, sub=[[round(a, 2), round(b, 2)] for a, b in iv]))
+        return iv
 
     # -- manual tools: list, search, pick, adapt, translate ---------------------------------
 
@@ -1194,8 +1446,6 @@ class Subtitles:
 
     def _sidecars(self, v: Video) -> list[dict]:
         p = Path(v.path)
-        st = self.state(v.path) or {}
-        mine = Path(self.target_path(v)).name
         out = []
         for n in sorted(os.listdir(p.parent)):
             if not n.startswith(p.stem + ".") or Path(n).suffix.lower() not in SUB_EXTS:
@@ -1208,14 +1458,12 @@ class Subtitles:
             row = {"name": n, "kind": "sidecar", "lang": self.sidecar_lang(v, n), "size": size,
                    "forced": "forced" in tags, "hi": bool({"hi", "sdh", "cc"} & set(tags)),
                    "editable": n.lower().endswith(".srt"), "has_backup": self.has_backup(v, str(p.parent / n))}
-            if n == mine:
-                row["origin"] = ("translated" if st.get("translated") else
-                                 st.get("status") if st.get("written") else "")
             out.append(row)
         return out
 
     async def listing(self, v: Video) -> dict:
         """What sits next to (and inside) the video, plus the state of the last job."""
+        busy = v.path in self._running      # as of before the look: a job ending meanwhile means "ask again"
         try:
             side = await asyncio.to_thread(self._sidecars, v)
         except OSError as err:
@@ -1223,15 +1471,22 @@ class Subtitles:
         emb = []
         if have_ffmpeg():
             emb = [{"name": f"#{i}", "kind": "embedded", "lang": lang, "codec": codec, "index": i}
-                   for i, codec, lang in (await probe(v.path)).get("subs", [])]
-        st = dict(self.state(v.path) or {})
+                   for i, codec, lang in (await self.probe(v.path)).get("subs", [])]
+        st = self.view(v.path) or {}
+        for row in side:
+            if row["name"] == Path(self.target_path(v)).name:
+                row["origin"] = ("translated" if st.get("translated") else
+                                 st.get("status") if st.get("written") else "")
         tr = self.translator()
         info = {"video": Path(v.path).name, "language": self.lang, "subs": side, "embedded": emb,
-                "state": st, "busy": v.path in self._running,
+                "state": st, "busy": busy or v.path in self._running,
                 "providers": self.providers.configured() if self.enabled else [],
                 "translators": [{"name": n, "label": "DeepL" if n == "deepl" else "Claude"}
                                 for n in self.translator_names()],
                 "os_quota_left": self.providers.os_quota_left()}
+        if "opensubtitles" in info["providers"]:
+            q = self.providers.os_quota()
+            info["quota"] = {k: q[k] for k in ("remaining", "limit", "reset")}
         if tr is not None and tr.name == "deepl":
             info["deepl"] = await tr.usage()
         return info
@@ -1242,17 +1497,18 @@ class Subtitles:
             raise RuntimeError(_("add an OpenSubtitles or SubDL API key in Settings → Media"))
         await self.prepare(v)
         release = v.release or Path(v.path).stem
-        out = []
+        out, hidden = [], 0
         for lang in langs or [self.lang, "en"]:
             if lang != self.lang and lang != "en":
                 continue
-            ranked = rank_candidates(await self.providers.search(v, lang), release, v.fps)
+            ranked, others = await self.candidates(v, lang)
+            hidden += others
             for c in ranked[:15]:
                 out.append({"provider": c.provider, "id": c.id, "lang": lang, "release": c.release,
                             "name": c.name, "downloads": c.downloads, "hi": c.hi, "forced": c.forced,
                             "fps": c.fps, "hash_match": c.hash_match,
                             "match": 100 if c.hash_match else round(100 * release_sim(c.release, release))})
-        return {"candidates": out, "providers": self.providers.configured()}
+        return {"candidates": out, "hidden": hidden, "providers": self.providers.configured()}
 
     # jobs: a manual action that runs in the background and leaves its outcome in the video's state
 
@@ -1269,15 +1525,16 @@ class Subtitles:
         if v.path in self._running:
             raise RuntimeError(_("this video is busy, try again in a minute"))
         self._running.add(v.path)
+        self._begin(v, kind)
         self._set(v, job={"kind": kind, "phase": "running", "message": "", "done": 0, "total": 0,
                           "at": time.time()})
         self.hub.spawn(self._job_guard(v, kind, fn), "subtitle job")
 
     async def _job_guard(self, v: Video, kind: str, fn):
         def progress(done, total):
-            self._job(v, done=done, total=total)
+            self._stage(v, "translate", n=done, of=total)
         try:
-            async with self._job_lock:
+            async with self._slot(v, MANUAL):
                 res = await fn(progress)
             self._job(v, kind=kind, phase="done", **{"ok": True, **(res or {})})
         except T.TranslateError as err:
@@ -1286,28 +1543,40 @@ class Subtitles:
             log.warning("subtitle %s job for %s failed: %s", kind, v.path, err)
             self._job(v, kind=kind, phase="done", ok=False, message=str(err) or type(err).__name__)
         finally:
-            self._running.discard(v.path)
+            self._end(v)
 
     async def do_pick(self, v: Video, c: Cand, lang: str | None = None, force=False) -> dict:
         """Download one candidate, validate / re-time it and write it as <stem>.<lang>.srt."""
         lang = lang or c.lang or self.lang
-        await self.prepare(v)
-        raw = await self.providers.download(c)
+        self._stage(v, "download")
+        cache: dict = {}
+        if force:
+            raw = await self.raw(c)
+        else:
+            await self.prepare(v)
+            if not await self._affordable(c, MANUAL):
+                return {"ok": False, "outcome": "failed", "message": self._quota_text()}
+            ahead = asyncio.ensure_future(self._reference(v, c, cache))
+            try:
+                raw = await self.raw(c)
+            except BaseException:
+                ahead.cancel()
+                raise
+            finally:
+                await asyncio.wait([ahead])
         srt = extract_srt(raw, v.season, v.episode)
         if not srt:
             return {"ok": False, "outcome": "rejected", "message": _("download had no usable .srt")}
-        res = await self._check(v, c, decode_text(srt), {}, lang=lang, force=force)
+        res = await self._check(v, c, decode_text(srt), cache, lang=lang, force=force)
         if res.get("reject"):
-            return {"ok": False, "outcome": "rejected", "can_force": True,
+            return {"ok": False, "outcome": "rejected", "can_force": True, "release": c.release,
+                    "pick": {"provider": c.provider, "id": c.id, "lang": lang, "release": c.release},
                     "message": _("rejected: {why}", why=res["reject"])}
+        self._stage(v, "write")
         target = self.target_path(v, lang)
         digest = await self._commit(v, lang, res["text"], backup=True)
         if lang == self.lang:
-            self._set(v, status=res["status"], provider=c.provider, release=c.release,
-                      score=res.get("score"), offset=round(res.get("offset", 0.0), 2),
-                      scale=round(res.get("scale", 1.0), 5), checked_at=time.time(), written=True,
-                      sha=digest, translated=None, message=res.get("note", ""))
-            self._drop_pending(v)
+            self._saved(v, c, res, digest)
         return {"outcome": res["status"], "file": Path(target).name, "offset": round(res.get("offset", 0.0), 2),
                 "scale": round(res.get("scale", 1.0), 5), "message": res.get("note", "")}
 
@@ -1369,7 +1638,7 @@ class Subtitles:
 
     # translation
 
-    async def _translation_source(self, v: Video, source: dict | None) -> tuple[list, str, str]:
+    async def _translation_source(self, v: Video, source: dict | None, prio: int = MANUAL) -> tuple[list, str, str]:
         """(cues, language, label) of the subtitle to translate: a sidecar, an embedded stream, or an
         English subtitle fetched online (validated and synced to the video like any other)."""
         src = source or {}
@@ -1387,7 +1656,7 @@ class Subtitles:
                 if len(cues) >= 20:
                     return cues, self.sidecar_lang(v, Path(path).name) or "en", Path(path).name
         if kind in ("auto", "embedded") and have_ffmpeg():
-            subs = [s for s in (await probe(v.path)).get("subs", []) if s[2] != self.lang]
+            subs = [s for s in (await self.probe(v.path)).get("subs", []) if s[2] != self.lang]
             if kind == "embedded" and src.get("index") is not None:
                 subs = [s for s in subs if s[0] == int(src["index"])]
             for idx, _codec, lang in sorted(subs, key=lambda s: s[2] != "en"):
@@ -1399,14 +1668,15 @@ class Subtitles:
                 if len(cues) >= 20:
                     return cues, lang or "en", f"#{idx}"
         if kind in ("auto", "online") and self.providers.configured():
+            self._stage(v, "search")
             await self.prepare(v)
-            cands = rank_candidates(await self.providers.search(v, "en"), v.release or Path(v.path).stem, v.fps)
+            cands, _others = await self.candidates(v, "en")
             cache: dict = {}
             for c in cands[:MAX_TRIES]:
-                if c.provider == "opensubtitles" and not self.providers.os_quota_left():
+                if not await self._affordable(c, prio):
                     continue
                 try:
-                    srt = extract_srt(await self.providers.download(c), v.season, v.episode)
+                    srt = extract_srt(await self.raw(c), v.season, v.episode)
                     res = await self._check(v, c, decode_text(srt), cache, lang="en") if srt else {"reject": "x"}
                 except Exception as err:
                     log.info("subtitles: English source %s failed: %s", c.id, err)
@@ -1435,7 +1705,7 @@ class Subtitles:
         return out
 
     async def do_translate(self, v: Video, provider: str | None = None, source: dict | None = None,
-                           progress=None, replace_real=False) -> dict:
+                           progress=None, replace_real=False, prio: int = MANUAL) -> dict:
         tr = self.translator(provider)
         if tr is None:
             raise T.TranslateError(_("no translation service is set up (DeepL or Claude key in Settings → Media)"))
@@ -1446,7 +1716,7 @@ class Subtitles:
             ours = await asyncio.to_thread(self._ours, prev, old, target)
             if not (ours and prev.get("translated")) and not replace_real:
                 raise T.TranslateError(_("an Italian subtitle already exists"))
-        cues, src_lang, label = await self._translation_source(v, source)
+        cues, src_lang, label = await self._translation_source(v, source, prio)
         chars = T.source_chars(cues)
         if tr.name == "deepl":
             u = await tr.usage()
@@ -1454,6 +1724,7 @@ class Subtitles:
                 raise T.TranslateError(_("DeepL has {left} characters left this month, {need} needed",
                                          left=u["remaining"], need=chars))
         t_in = getattr(tr, "tokens_in", 0), getattr(tr, "tokens_out", 0)
+        self._stage(v, "translate")
         out = await T.translate_cues(cues, tr, title=v.title or Path(v.path).stem, src=src_lang, progress=progress)
         text = format_srt(out)
         if not language_ok(" ".join(t for _a, _b, t in out), self.lang):
@@ -1463,7 +1734,8 @@ class Subtitles:
         meta = {"provider": tr.name, "model": getattr(tr, "model", ""), "from": src_lang, "source": label,
                 "cues": len(out), "chars": chars, "usd": usd, "at": time.time()}
         self._set(v, status="translated", provider=tr.name, release="", translated=meta, written=True,
-                  sha=digest, checked_at=time.time(), message=_("translated from {lang}", lang=src_lang))
+                  sha=digest, checked_at=time.time(), message=_("translated from {lang}", lang=src_lang),
+                  blocked_until=None, search_message="")
         self._drop_pending(v)
         return {"outcome": "translated", "provider": tr.name, "usd": usd, "chars": chars,
                 "message": _("translated with {name}", name=tr.label)}
@@ -1474,21 +1746,31 @@ class Subtitles:
         if v.path in self._running:
             return "busy"
         self._running.add(v.path)
+        self._begin(v, "auto")
+        before = self.state(v.path)
         try:
-            async with self._job_lock:
-                st = await self.fetch(v, check_audio=True, scan=True)
-                if st.get("status") == "not_found" and translate and self.translator_names():
+            async with self._slot(v, SCAN) as job:
+                st = await self.fetch(v, check_audio=True, prio=SCAN, job=job)
+                if (st.get("status") == "not_found" and not st.get("blocked_until")
+                        and translate and self.translator_names()):
                     try:
-                        await self.do_translate(v)
+                        with job.uncut():       # a translation half done is money lost
+                            await self.do_translate(v, prio=SCAN)
                         st = self.state(v.path) or st
                     except T.TranslateError as err:
                         log.info("scan: no translation for %s: %s", Path(v.path).name, err)
                         st = self._set(v, status="not_found", message=f"{st.get('message', '')} · {err}".strip(" ·"),
                                        checked_at=time.time())
-                return st.get("status", "")
+                return "blocked" if st.get("blocked_until") else st.get("status", "")
+        except Preempted:
+            self._restore_state(v, before)
+            return "preempted"
+        except asyncio.CancelledError:
+            self._restore_state(v, before)
+            raise
         except Exception as err:
             log.warning("scan: %s failed: %s", v.path, err)
-            self._set(v, status="error", message=str(err), checked_at=time.time())
+            self._set(v, status="error", message=str(err) or type(err).__name__, checked_at=time.time())
             return "error"
         finally:
-            self._running.discard(v.path)
+            self._end(v)

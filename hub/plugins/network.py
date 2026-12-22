@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-import sys
 import time
+from pathlib import Path
 
 from aiohttp import web
 
@@ -29,6 +29,7 @@ SERVICE_TYPES = [
     "_daap._tcp", "_nfs._tcp", "_sftp-ssh._tcp", "_miio._udp", "_amzn-wplay._tcp",
 ]
 OFFLINE_AFTER = 10 * 60
+ARP_TABLE = Path("/proc/net/arp")
 # whose instance name wins when several services describe the same host
 NAME_RANK = ["_airplay._tcp", "_googlecast._tcp", "_qdiscover._tcp", "_ihsp._tcp",
              "_hap._tcp", "_companion-link._tcp", "_smb._tcp", "_spotify-connect._tcp"]
@@ -66,6 +67,26 @@ def _props(info) -> dict:
     return out
 
 
+def parse_proc_arp(text: str) -> list[tuple[str, str]]:
+    """/proc/net/arp -> (ip, mac) of the hosts that answered (flag 0x2; 0x0 is a failed or pending lookup)."""
+    out = []
+    for line in text.splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 4 and int(f[2], 16) & 2 and f[3] != "00:00:00:00:00:00":
+            out.append((f[0], f[3]))
+    return out
+
+
+def parse_arp_an(text: str) -> list[tuple[str, str]]:
+    """macOS ``arp -an`` -> (ip, mac)."""
+    out = []
+    for line in text.splitlines():
+        m = re.search(r"(\d+\.\d+\.\d+\.\d+)\D.*?(([0-9a-f]{1,2}:){5}[0-9a-f]{1,2})", line, re.I)
+        if m and "incomplete" not in line:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
 def classify(dev: dict) -> tuple[str, str]:
     """-> (kind, suggested plugin)."""
     svc = dev["services"]
@@ -74,7 +95,7 @@ def classify(dev: dict) -> tuple[str, str]:
     if model.startswith("appletv"):
         return "apple_tv", "appletv"
     if model.startswith("audioaccessory") or "homepod" in model:
-        return "homepod", ""
+        return "homepod", "homepod"
     if "kef" in maker or dev.get("vendor") == "KEF":
         return "speaker", "kef"
     if "hisense" in maker:
@@ -145,6 +166,16 @@ class NetworkPlugin(Plugin):
         return {"devices": len(self.devices),
                 "online": sum(1 for d in self.devices.values() if d.get("online"))}
 
+    def attention(self):
+        """A HomePod on the network and the plugin never turned on (nor off): say so once, dismissible."""
+        if self.hub.cfg.plugin("homepod") is not None:
+            return []
+        pods = [d for d in self.devices.values() if d.get("online") and classify(d)[0] == "homepod"]
+        return [{"id": "homepod-found", "level": "info", "title": _("HomePod found: {names}", names=", ".join(
+                     sorted(d.get("name") or d["ip"] for d in pods))),
+                 "detail": _("Add it to see what it plays and control it from Casa."),
+                 "action": {"type": "page", "page": "network"}}] if pods else []
+
     def routes(self):
         return [web.get("/devices", self.list_devices)]
 
@@ -153,6 +184,7 @@ class NetworkPlugin(Plugin):
         ariston = self.hub.plugins.get("ariston")
         gw = (ariston.layout.get("gateway") or "").lower() if ariston else ""
         for d in self.devices.values():
+            d["kind"], d["suggested_plugin"] = classify(d)     # saved by an older version, maybe
             d["configured"] = bool(d.get("suggested_plugin")) and \
                 d["suggested_plugin"] in self.hub.plugins
             if gw and d.get("mac", "").replace(":", "") == gw:
@@ -213,18 +245,17 @@ class NetworkPlugin(Plugin):
     # -- ARP ---------------------------------------------------------------------------------
 
     async def _read_arp(self):
-        cmd = ["arp", "-an"] if sys.platform == "darwin" else ["ip", "neigh"]
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
-                                                    stderr=asyncio.subprocess.DEVNULL)
-        out, _ = await asyncio.wait_for(proc.communicate(), 10)
-        for line in out.decode(errors="ignore").splitlines():
-            m = re.search(r"(\d+\.\d+\.\d+\.\d+)\D.*?(([0-9a-f]{1,2}:){5}[0-9a-f]{1,2})", line, re.I)
-            if not m or "FAILED" in line or "incomplete" in line:
-                continue
-            ip = m.group(1)
+        if ARP_TABLE.exists():         # Linux: no fork, which could freeze a Pi short of memory for seconds
+            entries = parse_proc_arp(ARP_TABLE.read_text())
+        else:
+            proc = await asyncio.create_subprocess_exec("arp", "-an", stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.DEVNULL)
+            out, _err = await asyncio.wait_for(proc.communicate(), 10)
+            entries = parse_arp_an(out.decode(errors="ignore"))
+        for ip, mac in entries:
             if ip.endswith(".255") or ip.startswith(("224.", "239.", "169.254.")):
                 continue
-            mac = ":".join(p.zfill(2) for p in m.group(2).lower().split(":"))
+            mac = ":".join(p.zfill(2) for p in mac.lower().split(":"))
             d = self._device(ip)
             d["mac"] = mac
             if int(mac[:2], 16) & 2:

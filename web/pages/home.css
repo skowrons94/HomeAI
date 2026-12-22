@@ -59,6 +59,7 @@ input.vol { flex: 1; min-width: 60px; }
 @media (max-width: 760px) { .lchips { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* -- now playing -- */
+.playing-list { display: flex; flex-direction: column; gap: 8px; }
 .playing { display: flex; align-items: center; gap: 12px; }
 .playing .art { width: 56px; height: 56px; border-radius: 10px; object-fit: cover; flex: none;
                 background: var(--surface-2); display: grid; place-items: center; color: var(--muted); }

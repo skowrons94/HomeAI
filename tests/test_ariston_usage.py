@@ -2,6 +2,7 @@
 cost, routes. Fake device, no network, temp dirs only."""
 import asyncio
 import json
+import logging
 import sys
 import tempfile
 from datetime import date, datetime, timedelta
@@ -305,6 +306,69 @@ def test_plugin_and_routes():
         assert hub.entities["ariston.zone1"].state["program_level"] == "override"
         keys = {f["key"] for f in AristonPlugin.schema}
         assert {"gas_price", "gas_kwh_per_m3", "energy_interval", "latitude", "longitude"} <= keys
+
+
+
+def test_cloud_errors_and_bad_writes():
+    """A night-time 500 must not blank the thermostats at once or log every poll; writes are checked."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hub = Hub({"homekit": {"enabled": False}}, Path(tmp))
+        p = AristonPlugin(hub, {})
+        p.layout = {"gateway": "gw", "zones": [{"zone": 1, "min": 10, "max": 30, "step": 0.5}],
+                    "dhw": {"min": 36, "max": 60, "step": 1, "velis": False}, "galevo": True}
+        p._create_entities()
+
+        async def rejected(coro, exc):
+            try:
+                await coro
+            except exc:
+                return
+            raise AssertionError(exc)
+
+        async def offline():
+            await rejected(p.set_zone_level(1, "comfort", 20), ConnectionError)
+            await rejected(p.set_zone_temp(1, 20), ConnectionError)
+            await rejected(p.set_dhw_temp(45), ConnectionError)
+
+        asyncio.run(offline())
+
+        class Broken(FakeDev):
+            zone_numbers, plant_mode_options = [1], []
+
+            async def async_update_state(self):
+                raise RuntimeError("500")
+
+            async def async_set_water_heater_temperature(self, v):
+                raise AssertionError("sent %r" % v)
+
+            async def async_set_zone_mode(self, *a):
+                raise AssertionError("sent")
+
+            def get_zone_mode_options(self, z):
+                return [0, 1, 2]
+
+        p.device = Broken()
+        hub.update("ariston.zone1", available=True)
+        seen = []
+        handler = logging.Handler(logging.WARNING)
+        handler.emit = lambda r: seen.append(r.getMessage())
+        p.log.addHandler(handler)
+        try:
+            asyncio.run(p.refresh())
+            assert hub.entities["ariston.zone1"].available and p.heat.error == "500"
+            for _i in range(9):
+                asyncio.run(p.refresh())
+            assert not hub.entities["ariston.zone1"].available
+            assert len(seen) == 2, seen
+        finally:
+            p.log.removeHandler(handler)
+
+        async def bad():
+            for v in (99, 5, float("nan")):
+                await rejected(p.set_dhw_temp(v), ValueError)
+            await rejected(p.set_zone_mode(1, "cool"), ValueError)
+
+        asyncio.run(bad())
 
 
 if __name__ == "__main__":

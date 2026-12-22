@@ -309,3 +309,22 @@ a.mu-pv { text-decoration: none; }
 .mu-status[hidden], .mu-note[hidden] { display: none; }
 .mu-manage-row { flex-wrap: wrap; }
 .mu-manage-row .spacer { display: none; }
+
+/* endless lists, explore views, unified search */
+.mu-foot { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 14px 0; min-height: 24px; }
+.mu-foot .empty, .mu-foot .mu-inerr { align-self: stretch; }
+.mu-contents { display: contents; }
+.mu-grow { overflow: visible; }
+.mu-rail > .mu-inerr { width: 240px; }
+.mu-xcards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@media (min-width: 760px) { .mu-xcards { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.mu-xcard { display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 8px; text-align: left;
+  padding: 12px; min-width: 0; white-space: normal; background: var(--surface); box-shadow: var(--shadow); border-radius: var(--radius); }
+.mu-xcard .mu-ico-sm { width: 36px; height: 36px; }
+.mu-xcard:first-child { grid-column: 1 / -1; flex-direction: row; align-items: center; gap: 12px; }
+.mu-select { width: 100%; min-height: 44px; font-size: 16px; }
+.mu-band { margin: 18px 0 4px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
+.mu-corner { position: absolute; right: 4px; bottom: 4px; }
+.mu-at .mu-covwrap { width: 100%; }
+.mu-surprise { width: 100%; min-height: 44px; margin-bottom: 12px; gap: 8px; }
+.mu-surprise svg { width: 18px; height: 18px; }

@@ -1,6 +1,10 @@
 // Media: discover, search, favourites, downloads, library (hub/plugins/media).
-// Routes: #/media[/discover|watchlist|downloads|library|search/<q>|movie/<id>|series/<id>]
+// Routes: #/media[/discover|watchlist|downloads|library|search/<q>|movie/<id>|series/<id>
+//         |person/<id>|collection/<id>|discover/explore/<filters>|discover/list/<key>]
 import { t, api, h, icon, toast, sheet, ensureCss, act, debounce, fmt, bus, go, hasPlugin, errorCard, reload } from "../app.js";
+import { fill, genreName, poster, skeletons, endless, saveScroll, restoreScroll, patchCached, itemHash, exploreHash,
+         parseState, presets, decades, surpriseButton, renderExplore, renderSearch, renderPerson, renderCollection,
+         peopleBlock, similarBlock } from "./media_explore.js";
 
 const P = (path, opts) => api(`p/media/${path}`, opts);
 const FLAG = { it: "🇮🇹", en: "🇬🇧", fr: "🇫🇷", es: "🇪🇸", de: "🇩🇪", ru: "🇷🇺", uk: "🇺🇦", ko: "🇰🇷",
@@ -10,21 +14,7 @@ const tabList = () => [["library", t("Library")], ["downloads", t("Coming in")],
 const TABS = ["library", "downloads", "watchlist", "discover"];
 const lastTab = () => { try { const v = localStorage.getItem("casa.media.tab"); return TABS.includes(v) ? v : "library"; } catch { return "library"; } };
 const rememberTab = (v) => { try { if (TABS.includes(v)) localStorage.setItem("casa.media.tab", v); } catch {} };
-// back from a detail page lands where you were: scroll position per hash, for this tab session
-const saveScroll = () => { try { sessionStorage.setItem(`casa.media.scroll:${location.hash}`, String(window.scrollY)); } catch {} };
-const restoreScroll = () => {
-  let y = 0;
-  try { y = Number(sessionStorage.getItem(`casa.media.scroll:${location.hash}`)) || 0; } catch {}
-  try { sessionStorage.removeItem(`casa.media.scroll:${location.hash}`); } catch {}
-  if (y) requestAnimationFrame(() => window.scrollTo(0, y));
-};
 const enc = encodeURIComponent;
-// Cinemeta genres are English data (TMDB ones come already translated): namespaced keys,
-// since e.g. "History" is also a page title
-const genreName = (n) => { const k = `genre: ${n}`, v = t(k); return v === k ? n : v; };
-const itemHash = (it) => `#/media/${it.type}/${enc(it.id)}`;
-// replaceChildren() would print "null" for skipped optional children
-const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false && k !== ""));
 // crude: is this plot English? (Cinemeta has no Italian text; we don't translate, we say so)
 const looksEnglish = (txt) => {
   const w = ` ${String(txt).toLowerCase().replace(/[^a-zàèéìòù ]/g, " ")} `;
@@ -44,6 +34,7 @@ export default {
   async render(root, args) {
     ensureCss(`/static/pages/media.css?v=${window.CASA_V}`);
     const [view = "discover", ...rest] = args;
+    window.scrollTo(0, 0);   // a new page starts at the top; coming back, restoreScroll() moves on
     const off = [];
     const on = (fn) => { bus.addEventListener("media", fn); off.push(() => bus.removeEventListener("media", fn)); };
     const cleanup = () => off.forEach((f) => f());
@@ -55,12 +46,15 @@ export default {
           back: () => history.length > 1 ? history.back() : go("#/media"),
           retry: reload }));
       }
+      restoreScroll();
       return cleanup;
     }
+    if (view === "person") { await renderPerson(root, rest); return cleanup; }
+    if (view === "collection") { await renderCollection(root, rest[0]); return cleanup; }
 
     // header: title, search, tabs
     const results = h("div");
-    const search = h("input", { type: "search", placeholder: t("Search movies & series…"),
+    const search = h("input", { type: "search", placeholder: t("Films, series, actors, directors…"),
                                 value: view === "search" ? rest.join("/") : "", enterkeyhint: "search" });
     const tabs = h("div.tabs");
     const paintTabs = (active) => fill(tabs, ...tabList().map(([id, label]) =>
@@ -148,22 +142,6 @@ function warnings(el, s) {
   fill(el, ...out);
 }
 
-function poster(it, clickable = true) {
-  clickable = clickable !== false;  // Array.map passes the index (0 on the first card!)
-  const open = () => it.id && it.type ? (saveScroll(), go(itemHash(it))) : toast(t("This title can't be opened (no id)"), true);
-  const img = it.poster ? h("img", { src: it.poster, loading: "lazy", alt: "" }) : h("div.ph", it.title);
-  return h("div.poster", { onclick: clickable ? open : null, title: it.title,
-                          style: clickable ? null : { cursor: "default" } },
-    h("div.img", img,
-      h("div.badges",
-        it.in_library && h("span.badge.lib", { title: t("In your library") }, icon("check")),
-        it.favourite && h("span.badge.fav", { title: t("To watch") }, icon("heart"))),
-      it.rating && h("span.rating", `★ ${fmt.num(it.rating, 1)}`),
-      it.type === "series" && h("span.kindtag", t("Series"))),
-    h("div.t", it.title),
-    it.year ? h("div.y", String(it.year)) : null);
-}
-
 // release rejection reasons come from hub/plugins/media/ranking.py (English codes)
 function reason(r) {
   const m = /^(too big) \((.+)\)$/.exec(r) || /^(language): (.+)$/.exec(r) || /^(wrong) (.+)$/.exec(r);
@@ -176,16 +154,13 @@ function reason(r) {
           "single episode": t("single episode") }[m[2]] || m[2];
     return t("wrong {what}", { what });
   }
-  return { "different title": t("different title"), "cam/telesync": t("cam/telesync"), "no seeders": t("no seeders"),
+  return { "different title": t("different title"), "title differs": t("title differs"), "cam/telesync": t("cam/telesync"), "no seeders": t("no seeders"),
            "4K not allowed": t("4K not allowed") }[r] || r;
 }
 
 const loading = () => h("div.empty", h("div.spin"));
 
-// placeholder posters (same size as real ones) while a rail/grid loads
 const withImage = (items) => items.filter((it) => it.poster);
-const skeletons = (n = 4) => Array.from({ length: n }, () =>
-  h("div.poster.skel", h("div.img"), h("div.t"), h("div.y")));
 const skelRail = () => [h("div.section", h("h2.skel-h", "\u00a0")), h("div.m-row", skeletons(4))];
 
 // friendly empty state: icon, one sentence, a button that leads somewhere
@@ -193,15 +168,8 @@ const emptyState = (ico, text, label, hash) =>
   h("div.empty.m-empty", h("div.m-empty-ico", icon(ico)), h("p", text),
     h("button.primary", { onclick: () => go(hash) }, label));
 
-// ---------------------------------------------------------------- discover / search
+// ---------------------------------------------------------------- discover
 
-const SORTS = () => [["popular", t("Most popular")], ["rated", t("Highest rated")], ["recent", t("Newest")]];
-// decades, then the last dozen years
-const YEARS = () => {
-  const y = new Date().getFullYear();
-  return [...[2020, 2010, 2000, 1990, 1980, 1970, 1960].filter((d) => d <= y).map((d) => [`${d}s`, `${d}–${String(d + 9).slice(2)}`]),
-          ...Array.from({ length: 12 }, (_, i) => [String(y - i), String(y - i)])];
-};
 const hue = (s) => [...String(s)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
 
 // big tappable genre tiles; backdrops arrive later (one TMDB call per genre the first time)
@@ -225,194 +193,120 @@ function genreTiles(list, kind, onPick) {
   return grid;
 }
 
-/** An endless grid: `fetchPage(page)` -> {items, has_more}; loads on "More" and when the end scrolls into view. */
-function pagedGrid(fetchPage, { errTitle, current = () => true, minFill = 12, keep = (x) => true } = {}) {
-  const grid = h("div.m-grid");
-  const more = h("button", t("More"));
-  const box = h("div.m-more", more);
-  let page = 0, busy = false, done = false, gen = 0, io = null;
-  const live = () => current() && grid.isConnected !== false;
-  async function next() {
-    if (busy || done) return;
-    busy = true; more.disabled = true;
-    const my = gen;
-    try {
-      // a filtered page can come out thin: keep fetching until the grid has something to show
-      while (!done) {
-        const r = await fetchPage(page + 1);
-        if (my !== gen || !current()) return;
-        page = r.page || page + 1;
-        grid.querySelectorAll(".skel").forEach((x) => x.remove());
-        grid.append(...r.items.filter(keep).map((it) => poster(it)));
-        done = !r.has_more;
-        if (grid.children.length >= minFill) break;
-      }
-      if (!grid.children.length && done) box.replaceChildren(h("div.empty", t("Nothing found.")));
-      else if (done) box.replaceChildren();
-    } catch (e) {
-      grid.querySelectorAll(".skel").forEach((x) => x.remove());
-      if (my === gen) box.replaceChildren(errorCard(e.message, { title: t("Couldn't load more"),
-        retry: () => { box.replaceChildren(more); busy = false; next(); } }));
-    } finally { if (my === gen) { busy = false; more.disabled = false; } }
-  }
-  more.onclick = next;
-  const reset = () => {
-    gen++; page = 0; busy = false; done = false;
-    grid.replaceChildren(...skeletons(6));
-    box.replaceChildren(more);
-    return next();
-  };
-  if ("IntersectionObserver" in window) {
-    io = new IntersectionObserver((e) => {
-      if (!current() || !grid.isConnected) { io.disconnect(); return; }
-      if (e[0].isIntersecting && page) next();
-    }, { rootMargin: "400px" });
-    io.observe(box);
-  }
-  grid.append(...skeletons(6));
-  return { grid, box, reset, start: next };
+const lastKind = () => { try { return localStorage.getItem("casa.media.kind") === "series" ? "series" : "movie"; } catch { return "movie"; } };
+const rememberKind = (k) => { try { localStorage.setItem("casa.media.kind", k); } catch {} };
+// the rows of the home view, kept a few minutes so that coming back is instant
+let home = null;
+
+/** Ways into the catalogue above the rows: filters, a lucky pick, ready-made lists, decades. */
+function entryPoints(kind, full, onKind) {
+  const chip = (label, state) => h("a.chip.g", { href: exploreHash(state) }, label);
+  const base = { type: kind, genres: [], providers: [], sort: "popular" };
+  return h("div.m-entry",
+    h("div.m-chips",
+      h("div.seg.m-kind", [["movie", t("Movies")], ["series", t("Series")]].map(([k, l]) =>
+        h(`button${k === kind ? ".active" : ""}`, { onclick: () => k !== kind && onKind(k) }, l))),
+      h("a.chip.g.on", { href: exploreHash(base) }, t("Filters")),
+      h("a.chip.g", { href: `#/media/discover/${kind}/genres` }, t("Genres")),
+      full && surpriseButton(base),
+      presets(kind, full).map((p) => chip(p.label, p.state))),
+    full ? h("div.m-chips", decades().map((d) =>
+      chip(t("{decade}s", { decade: d }), { ...base, year_from: d, year_to: d + 9, sort: "voted" }))) : null);
 }
 
 async function renderDiscover(el, kind, genre, current = () => true) {
+  if (kind === "explore") return renderExplore(el, genre, current);
   if (kind === "list") return renderSectionList(el, genre, current);
-  kind = kind === "series" ? "series" : "movie";
+  if (kind !== "series" && kind !== "movie") return renderHome(el, current);
   genre = genre ? decodeURIComponent(genre) : "";
-  let mode = genre === "genres" ? "genres" : genre ? "genre" : "home";
-  if (mode === "genres") genre = "";
-  let sort = "popular", year = "";
+  // links to one genre (old bookmarks too) are the Explore page with that filter
+  if (genre && genre !== "genres") {
+    const state = parseState(`type=${kind}`);
+    state.genres = [genre];
+    history.replaceState(null, "", exploreHash(state));
+    return renderExplore(el, `type=${kind}&genres=${enc(genre)}`, current);
+  }
   const out = h("div");
   const seg = h("div.seg.m-kind");
-  const gbtn = h("button.m-gbtn");
-  const strip = h("div.m-strip", seg, gbtn);
-  const cache = {};   // kind -> genres
-  let token = null;
-  const alive = () => current();
-  const setHash = () => alive() && history.replaceState(null, "", mode === "genre" ? `#/media/discover/${kind}/${enc(genre)}`
-    : mode === "genres" ? `#/media/discover/${kind}/genres` : "#/media/discover");
-  const paintStrip = () => {
+  const show = async () => {
+    const mine = kind;
+    history.replaceState(null, "", `#/media/discover/${kind}/genres`);
+    rememberKind(kind);
     fill(seg, ...[["movie", t("Movies")], ["series", t("Series")]].map(([k, l]) =>
-      h(`button${k === kind ? ".active" : ""}`, { onclick: () => { if (k !== kind) { kind = k; open(mode === "home" ? "home" : "genres"); } } }, l)));
-    fill(gbtn, t("Genres"));
-    gbtn.className = `m-gbtn${mode !== "home" ? " on" : ""}`;
-    gbtn.onclick = () => open(mode === "home" ? "genres" : "home");
+      h(`button${k === kind ? ".active" : ""}`, { onclick: () => { if (k !== kind) { kind = k; show(); } } }, l)));
+    fill(out, loading());
+    try {
+      const { genres } = await P(`genres?type=${mine}`);
+      if (!current() || mine !== kind) return;
+      fill(out, genres.length ? genreTiles(genres, mine, (g) => {
+        const state = parseState(`type=${mine}`);
+        state.genres = [g.id];
+        saveScroll();
+        go(exploreHash(state));
+      }) : h("div.empty", t("No genres available.")));
+    } catch (e) { if (current() && mine === kind) fill(out, errorCard(e.message, { title: t("Couldn't load genres"), retry: show })); }
   };
-  function open(m, g = "") { mode = m; genre = g; sort = "popular"; year = ""; paintStrip(); show(); }
-  const genreList = async () => (cache[kind] ||= (await P(`genres?type=${kind}`)).genres);
-
-  async function show() {
-    setHash();
-    const mine = token = {};
-    if (mode === "home") return rows(mine);
-    fill(out, h("div.empty", h("div.spin")));
-    let list;
-    try { list = await genreList(); }
-    catch (e) { if (mine === token) fill(out, errorCard(e.message, { title: t("Couldn't load genres"), retry: show })); return; }
-    if (mine !== token) return;
-    if (mode === "genres") {
-      fill(out, h("div.section", h("h2", t("Genres"))),
-        list.length ? genreTiles(list, kind, (g) => open("genre", g.id))
-                    : h("div.empty", t("No genres available.")));
-    } else {
-      genreGrid(mine, list.find((x) => x.id === genre));
-    }
-  }
-
-  function genreGrid(mine, g) {
-    const pg = pagedGrid((page) => P(`discover/genre?type=${kind}&genre=${enc(genre)}&page=${page}&sort=${sort}&year=${enc(year)}`),
-      { errTitle: t("Couldn't load genre"), current: () => mine === token && alive(), keep: (it) => it.poster });
-    const sortSeg = h("div.seg.m-sort");
-    const paintSort = () => fill(sortSeg, ...SORTS().map(([k, l]) =>
-      h(`button${k === sort ? ".active" : ""}`, { onclick: () => { sort = k; paintSort(); pg.reset(); } }, l)));
-    const yearSel = h("select.m-year", { "aria-label": t("Year"),
-      onchange: (e) => { year = e.target.value; pg.reset(); } },
-      h("option", { value: "" }, t("Any year")),
-      YEARS().map(([v, l]) => h("option", { value: v }, l)));
-    yearSel.value = year;
-    paintSort();
-    fill(out,
-      h("div.m-ghead",
-        h("button.ghost", { onclick: () => open("genres") }, icon("left"), t("Genres")),
-        h("h2", genreName(g ? g.name : genre))),
-      h("div.m-gctl", sortSeg, yearSel),
-      pg.grid, pg.box);
-    pg.start();
-  }
-  async function rows(mine) {
-    fill(out, skelRail(), skelRail());
-    let d, err = null;
-    try { d = await P("discover"); } catch (e) { err = e; d = { sections: [] }; }
-    if (mine !== token) return;
-    const secs = d.sections.filter((s) => withImage(s.items).length);
-    fill(out, ...secs.map((s) => [
-      h("div.section", h("h2", s.title),
-        h("a.m-seeall", { href: `#/media/discover/list/${enc(s.key)}` }, t("See all"), icon("right"))),
-      h("div.m-row", withImage(s.items).map((it) => poster(it))),
-    ]).flat());
-    if (!secs.length) fill(out, errorCard(err?.message, { title: t("Couldn't reach the movie database."),
-                                                          retry: show }));
-  }
-  fill(el, strip, out);
-  paintStrip();
+  fill(el, h("div.m-ghead",
+    h("button.ghost", { onclick: () => go("#/media/discover") }, icon("left"), t("Discover")),
+    h("h2", t("Genres"))), seg, out);
   await show();
+}
+
+async function renderHome(el, current) {
+  let kind = lastKind();
+  const entry = h("div"), out = h("div");
+  const paintEntry = () => fill(entry, entryPoints(kind, home?.data.provider === "tmdb", (k) => {
+    kind = k; rememberKind(k); paintEntry();
+  }));
+  const rows = () => {
+    const secs = home.data.sections.filter((s) => withImage(s.items).length);
+    const lists = secs.map((s) => {
+      // the first page is here already; the row goes on from page 2 as you scroll sideways
+      const list = endless({ key: `home:${s.key}:${home.ts}`, row: true, current, seed: s.items,
+        fetchPage: (page) => P(`discover/section?key=${enc(s.key)}&page=${page}`) });
+      return { s, list };
+    });
+    fill(out, ...lists.map(({ s, list }) => [
+      h("div.section", h("h2", s.title),
+        h("a.m-seeall", { href: `#/media/discover/list/${enc(s.key)}`, onclick: saveScroll }, t("See all"), icon("right"))),
+      list.el,
+    ]).flat());
+    lists.forEach(({ list }) => list.start());
+    if (!secs.length) fill(out, errorCard(null, { title: t("Couldn't reach the movie database."), retry: load }));
+  };
+  const load = async () => {
+    if (!home || Date.now() - home.ts > 15 * 60e3) {
+      fill(out, skelRail(), skelRail());
+      let data;
+      try { data = await P("discover"); }
+      catch (e) {
+        if (current()) fill(out, errorCard(e.message, { title: t("Couldn't reach the movie database."), retry: load }));
+        return;
+      }
+      if (!current()) return;
+      home = { data, ts: Date.now() };
+      if (!data.sections.length) home.ts = 0;  // nothing came: ask again next time
+      paintEntry();
+    }
+    rows();
+  };
+  paintEntry();
+  fill(el, entry, out);
+  await load();
 }
 
 // "See all" of one Discover row: the whole list, page after page
 async function renderSectionList(el, key, current) {
   key = decodeURIComponent(key || "");
-  const first = await P(`discover/section?key=${enc(key)}&page=1`);
-  if (!current()) return;
-  const pg = pagedGrid((page) => page === 1 ? Promise.resolve(first) : P(`discover/section?key=${enc(key)}&page=${page}`),
-    { current, keep: (it) => it.poster });
-  // page 1 is already here: show it, then continue from page 2
+  const fetchPage = (page) => P(`discover/section?key=${enc(key)}&page=${page}`);
+  const title = h("h2", home?.data.sections.find((s) => s.key === key)?.title || "");
+  const list = endless({ key: `list:${key}`, current,
+    fetchPage: async (page) => { const r = await fetchPage(page); title.textContent = r.title; return r; } });
+  if (list.state.meta) title.textContent = list.state.meta.title;
   fill(el, h("div.m-ghead",
     h("button.ghost", { onclick: () => go("#/media/discover") }, icon("left"), t("Discover")),
-    h("h2", first.title)), pg.grid, pg.box);
-  pg.start();
-}
-
-async function renderSearch(el, q, current = () => true) {
-  // keep the previous results on screen (dimmed) while the new ones load: no jumping
-  if (el.querySelector(".m-grid") && !el.querySelector(".skel")) el.classList.add("m-stale");
-  else fill(el, h("div.m-grid", skeletons(6)));
-  let first;
-  try { first = await P(`search?q=${enc(q)}`); }
-  catch (e) {
-    if (!current()) return;
-    el.classList.remove("m-stale");
-    fill(el, errorCard(e.message, { title: t("Search failed"), retry: () => renderSearch(el, q, current) }));
-    return;
-  }
-  if (!current()) return;
-  el.classList.remove("m-stale");
-  let kind = "all";   // all | movie | series
-  const seg = h("div.seg.m-kind");
-  const listBox = h("div");
-  let all = [...first], page = 1, busy = false, more = first.length >= 10;
-  const moreBtn = h("button", { onclick: () => load() }, t("More"));
-  const paint = () => {
-    const items = all.filter((it) => kind === "all" || it.type === kind);
-    fill(seg, ...[["all", t("All")], ["movie", t("Movies")], ["series", t("Series")]].map(([k, l]) =>
-      h(`button${k === kind ? ".active" : ""}`, { onclick: () => { kind = k; paint(); } }, l)));
-    fill(listBox, items.length ? h("div.m-grid", items.map((it) => poster(it))) : h("div.empty", t("Nothing found.")),
-      more ? h("div.m-more", moreBtn) : null);
-  };
-  async function load() {
-    if (busy) return;
-    busy = true; moreBtn.disabled = true;
-    try {
-      const r = await P(`search?q=${enc(q)}&page=${page + 1}`);
-      if (!current()) return;
-      page++;
-      const seen = new Set(all.map((x) => `${x.type}:${x.id}`));
-      const fresh = r.filter((x) => !seen.has(`${x.type}:${x.id}`));
-      all.push(...fresh);
-      more = fresh.length > 0;
-      paint();
-    } catch (e) { toast(e.message, true); }
-    finally { busy = false; moreBtn.disabled = false; }
-  }
-  fill(el, h("div.section", h("h2", t("Results for “{q}”", { q })), seg), listBox);
-  paint();
+    title), list.el);
+  list.start();
 }
 
 // ---------------------------------------------------------------- detail
@@ -452,6 +346,7 @@ async function renderDetail(root, type, id, on) {
     await act(async () => {
       if (it.watch) { await P(`watchlist/${enc(`${type}:${it.id}`)}`, { method: "DELETE" }); it.watch = null; toast(t("Removed from your list")); }
       else { it.watch = await P("watchlist", { body: { type, id: it.id } }); toast(t("❤️ Added - I'll keep an eye on it")); }
+      patchCached(type, it.id, { favourite: !!it.watch });
       paint();
     }, favBtn);
   }
@@ -488,12 +383,12 @@ async function renderDetail(root, type, id, on) {
     type === "movie" && it.in_library && it.library_file && fileCard(it.library_file, {
       title: it.title, onDeleted: () => { it.in_library = false; it.library_file = null; reload(); } }),
     type === "movie" && it.in_library && it.library_path && subsButton(it),
-    type === "movie" && it.in_library && it.library_file && h("button", { onclick: () => openSubs({
-      file: it.library_file.id, title: it.title, year: it.year, imdb_id: it.imdb_id }) }, t("Subtitles…")),
     favRow, dlBox,
     it.overview && h("div.stack", { style: { gap: "4px" } }, h("p.overview", { style: { margin: 0 } }, it.overview),
       english && h("span.small.muted", t("Plot in English"))),
-    it.cast?.length && h("div.small.muted", t("With "), it.cast.slice(0, 6).join(", ")));
+    peopleBlock(it, type));
+  const similar = similarBlock(it, type);
+  if (similar) root.append(similar);
 
   if (hasPlugin("sync")) sharedBlock(it, type).then((el) => el && favRow.after(el)).catch(() => {});
   if (type === "series") body.append(await seasonsView(it, on));
@@ -505,6 +400,7 @@ function subsButton(it) {
   const name = { it: t("Italian"), en: t("English"), es: t("Spanish"), fr: t("French"), de: t("German"), pt: t("Portuguese") }[lang] || lang.toUpperCase();
   const chip = h("span.chip");
   const btn = h("button", { onclick: () => act(async () => {
+    if (it.library_file) return openSubs({ file: it.library_file.id, title: it.title, year: it.year, imdb_id: it.imdb_id }, () => poll().catch(() => {}));
     await P("subtitles", { body: { path: it.library_path, title: it.title, year: it.year, imdb_id: it.imdb_id } });
     toast(t("Looking for {lang} subtitles…", { lang: name }));
     await poll();
@@ -692,7 +588,7 @@ async function renderWatchlist(el, on) {
     fill(el, h("div.section", h("h2", t("To watch")), h("span.muted", items.length)),
       h("div.list", items.map((w) => h("div.item",
         w.poster ? h("img", { src: w.poster, alt: "", loading: "lazy", style: { width: "46px", height: "69px", borderRadius: "6px", objectFit: "cover", flex: "none" } }) : null,
-        h("div.stack", { style: { gap: "4px", flex: 1, minWidth: 0, cursor: "pointer" }, onclick: () => { saveScroll(); go(`#/media/${w.type}/${enc(w.id)}`); } },
+        h("div.stack", { style: { gap: "4px", flex: 1, minWidth: 0, cursor: "pointer" }, onclick: () => { saveScroll(); go(itemHash(w)); } },
           h("b.ellipsis", w.title, w.year ? h("span.muted", ` (${w.year})`) : ""),
           h("div.row.wrap", h(`span.chip${WSTATUS[w.status] ? "." + WSTATUS[w.status] : ""}`, wlabel(w.status || "new")),
             h("span.small.muted", w.note || ""),

@@ -148,6 +148,9 @@ class BluetoothPlugin(Plugin):
         self.hub.remove_entity(eid_for(addr))
         self.hub.homekit.remove(eid_for(addr))
         self.last_seen.pop(eid_for(addr), None)
+        if self.config.get("auto_add", True):   # else its next packet adds it straight back
+            self.ignored.add(addr)
+            self.hub.store.set("bluetooth.ignored", sorted(self.ignored))
         return True
 
     # -- advertisements --------------------------------------------------------------
@@ -194,6 +197,8 @@ class BluetoothPlugin(Plugin):
                 e.attrs.update(model=k["model"], manufacturer=k["manufacturer"],
                                measures=k["measures"],
                                units={m: UNITS[m] for m in k["measures"] if m in UNITS})
+                if self._wants_homekit(addr, k["measures"]):   # first frame may have been battery only
+                    self.hub.homekit.expose(e, e.id)
         self._ensure_entity(addr)
         self._push(addr, vals, rssi)
 

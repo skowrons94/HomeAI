@@ -1,9 +1,11 @@
 """Apple TV remote: presses answer at once, a dead connection is replaced."""
 
 import asyncio
+import gc
 import sys
 import tempfile
 import time
+import weakref
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -92,6 +94,117 @@ def test_stale_presses_dropped():
             await asyncio.sleep(0.05)
             assert sent == ["down"]
             worker.cancel()
+    asyncio.run(run())
+
+
+
+def test_two_callers_connect_once():
+    """The watchdog and a key press arriving together used to open two connections and leak one."""
+    async def run():
+        with tempfile.TemporaryDirectory() as d:
+            hub, p = make(d)
+            made = []
+
+            class Conf:
+                name, address = "tv", "h"
+                device_info = type("I", (), {"model": "x"})()
+
+                def set_credentials(self, *a):
+                    pass
+
+            async def scan(timeout=5):
+                await asyncio.sleep(0.02)
+                return [Conf()]
+
+            async def connect(conf, loop):
+                atv = type("A", (), {})()
+                atv.push_updater = type("U", (), {"start": lambda s: None})()
+                atv.metadata = type("M", (), {"playing": lambda s: asyncio.sleep(0)})()
+                made.append(atv)
+                return atv
+
+            async def update(playing):
+                pass
+
+            p._scan, p._update_from = scan, update
+            import pyatv
+            real, pyatv.connect = pyatv.connect, connect
+            try:
+                await asyncio.gather(p._ensure_connected(), p._ensure_connected())
+            finally:
+                pyatv.connect = real
+            assert len(made) == 1, len(made)
+    asyncio.run(run())
+
+
+
+def test_listeners_survive_garbage_collection():
+    """pyatv keeps weak references: listeners created inline were collected at once, so
+    now-playing, power and connection-lost events never arrived."""
+    async def run():
+        with tempfile.TemporaryDirectory() as d:
+            hub, p = make(d)
+
+            class Producer:   # like pyatv's StateProducer
+                _ref = None
+                listener = property(lambda s: s._ref() if s._ref else None,
+                                    lambda s, v: setattr(s, "_ref", weakref.ref(v)))
+
+            class ATV(Producer):
+                def __init__(self):
+                    self.push_updater = type("U", (Producer,), {"start": lambda s: None, "stop": lambda s: None})()
+                    self.power = Producer()
+                    self.metadata = type("M", (), {"playing": lambda s: asyncio.sleep(0)})()
+
+                def close(self):
+                    return set()
+
+            class Conf:
+                name, address = "tv", "h"
+                device_info = type("I", (), {"model": "x"})()
+
+                def set_credentials(self, *a):
+                    pass
+
+            async def scan(timeout=5):
+                return [Conf()]
+
+            async def connect(conf, loop):
+                return ATV()
+
+            seen = []
+
+            async def update(playing):
+                seen.append(playing)
+
+            p._scan, p._update_from = scan, update
+            import pyatv
+            from pyatv.const import PowerState
+            real, pyatv.connect = pyatv.connect, connect
+            try:
+                await p._ensure_connected()
+                first = p.atv
+                seen.clear()
+                gc.collect()
+                assert first.listener and first.push_updater.listener and first.power.listener
+                first.push_updater.listener.playstatus_update(None, "song")
+                await asyncio.sleep(0.01)
+                assert seen == ["song"], seen
+                first.power.listener.powerstate_update(PowerState.Off, PowerState.On)
+                assert hub.entities[p.eid].state["on"] is True
+                old_push, old_power = first.push_updater.listener, first.power.listener
+                await p._disconnect()
+                await p._ensure_connected()
+                seen.clear()
+                old_push.playstatus_update(None, "late")
+                old_power.powerstate_update(PowerState.On, PowerState.Off)
+                await asyncio.sleep(0.01)
+                assert seen == [] and hub.entities[p.eid].state["on"] is True
+                first = p.atv
+                first.listener.connection_lost(None)
+                assert p.atv is None and not hub.entities[p.eid].available
+            finally:
+                pyatv.connect = real
     asyncio.run(run())
 
 

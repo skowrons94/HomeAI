@@ -10,6 +10,7 @@ const PAGE_HINT = () => ({
   network: t("Devices connected at home"),
   settings: t("Integrations, password, language"),
   social: t("What friends watched and cooked"),
+  files: t("The folders on the NAS"),
   home: t("The house at a glance"), media: t("Movies and series"), recipes: t("Recipes and shopping list"),
 });
 

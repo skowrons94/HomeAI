@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
+import re
 import time
 from datetime import date
 from urllib.parse import quote
@@ -41,6 +43,16 @@ VIRTUAL = {
 SORTS = {"popular": ("popularity.desc", {"movie": 20, "tv": 10}),
          "rated": ("vote_average.desc", {"movie": 500, "tv": 200}),
          "recent": ("{date}.desc", {"movie": 10, "tv": 5})}
+
+
+# Explore: sort -> TMDB sort_by
+EXPLORE_SORTS = {"popular": "popularity.desc", "rated": "vote_average.desc", "newest": "{date}.desc",
+                 "oldest": "{date}.asc", "voted": "vote_count.desc"}
+MEM_MAX = 300          # in-memory API answers kept
+CINEMA_YEARS = (1874, 2100)
+# TV genres that are appearances rather than roles: news, reality, talk
+APPEARANCE_GENRES = {10763, 10764, 10767}
+SELF_RE = re.compile(r"^(self|himself|herself|se stess[oa]|s[eé] stess[oa])\b", re.I)
 
 
 def year_range(year: str) -> tuple[str, str]:
@@ -111,8 +123,10 @@ class Metadata:
                 raise PermissionError(_("TMDB rejected the API key"))
             r.raise_for_status()
             data = await r.json(content_type=None)
-        if len(self.mem) > 600:
+        if len(self.mem) >= MEM_MAX:  # drop the expired ones, then the oldest
             self.mem = {k: v for k, v in self.mem.items() if v[0] > now}
+            for k in list(self.mem)[:max(0, len(self.mem) - MEM_MAX * 3 // 4)]:
+                del self.mem[k]
         self.mem[ck] = (now + ttl, data)
         if persist:
             self.plugin.hub.store.execute(
@@ -190,31 +204,35 @@ class Metadata:
         ]
 
     async def sections(self) -> list[dict]:
-        """Rows for the Discover page."""
-        if self.provider == "tmdb":
-            out = []
-            for key, title, path, t, params in self._tmdb_specs():
+        """Rows for the Discover page, fetched side by side (a failing row is left out)."""
+        sem = asyncio.Semaphore(4)  # a Pi and a free API: a few at a time
+
+        async def one(label, fetch):
+            async with sem:
                 try:
-                    data = await self._tmdb(path, ttl=3 * 3600, **params)
+                    return await fetch()
                 except Exception as err:
-                    log.warning("TMDB %s: %s", path, err)
-                    continue
+                    log.warning("%s: %s", label, err)
+                    return None
+
+        if self.provider == "tmdb":
+            async def row(key, title, path, t, params):
+                data = await self._tmdb(path, ttl=3 * 3600, **params)
                 items = [x for x in (self._norm_tmdb(i, t) for i in data.get("results", [])) if x]
                 if key == "upcoming":
                     today = date.today().isoformat()
                     items = [i for i in items if (i["release_date"] or "") >= today] or items
-                out.append({"key": key, "title": title, "items": items})
-            return out
-        out = []
-        for key, title, t, path in self._cinemeta_specs():
-            try:
+                return {"key": key, "title": title, "items": items}
+
+            jobs = [one(f"TMDB {spec[2]}", lambda spec=spec: row(*spec)) for spec in self._tmdb_specs()]
+        else:
+            async def row(key, title, t, path):
                 data = await self._get(CINEMETA + path + ".json", ttl=6 * 3600)
-            except Exception as err:
-                log.warning("Cinemeta %s: %s", path, err)
-                continue
-            out.append({"key": key, "title": title,
-                        "items": [self._norm_cinemeta(m, t) for m in data.get("metas", [])[:40]]})
-        return out
+                return {"key": key, "title": title,
+                        "items": [self._norm_cinemeta(m, t) for m in data.get("metas", [])]}
+
+            jobs = [one(f"Cinemeta {spec[3]}", lambda spec=spec: row(*spec)) for spec in self._cinemeta_specs()]
+        return [r for r in await asyncio.gather(*jobs) if r]
 
     async def section_page(self, key: str, page: int = 1) -> dict:
         """One Discover row as a paged list ("See all"): {key, title, items, page, has_more}."""
@@ -363,6 +381,200 @@ class Metadata:
         # interleave so a series isn't buried under 20 movies (and vice versa)
         return [i for pair in zip(*lists) for i in pair] + lists[0][len(lists[1]):] + lists[1][len(lists[0]):]
 
+    # -- explore ----------------------------------------------------------------------
+
+    async def providers_it(self, type_: str) -> list[dict]:
+        """Streaming services in the hub's region, best known first: [{id, name, logo}]."""
+        kind = "movie" if type_ == "movie" else "tv"
+        data = await self._tmdb(f"/watch/providers/{kind}", ttl=7 * 86400, persist=True,
+                                watch_region=self.region)
+        rows = sorted(data.get("results", []), key=lambda p: (
+            (p.get("display_priorities") or {}).get(self.region, p.get("display_priority", 999))))
+        # JustWatch's own entries are not services one subscribes to
+        rows = [p for p in rows if not p["provider_name"].startswith("JustWatch")]
+        return [{"id": p["provider_id"], "name": p["provider_name"],
+                 "logo": IMG + "w92" + p["logo_path"] if p.get("logo_path") else None} for p in rows[:14]]
+
+    async def explore(self, type_: str, f: dict, page: int = 1) -> dict:
+        """Filtered browsing: {items, page, has_more, total}. `f` holds validated filters
+        (see explore.parse_filters). Cinemeta knows only one genre and popular / rated."""
+        page = max(1, min(page, 500))
+        sort = f.get("sort") or "popular"
+        if self.provider != "tmdb":
+            cat = "imdbRating" if sort == "rated" else "top"
+            genre = (f.get("genres") or [""])[0]
+            skip = (page - 1) * CINEMETA_PAGE
+            extra = (f"genre={quote(genre)}&" if genre else "") + f"skip={skip}"
+            data = await self._get(f"{CINEMETA}/catalog/{type_}/{cat}/{extra}.json", ttl=3 * 3600)
+            metas = data.get("metas", [])
+            return {"items": [self._norm_cinemeta(m, type_) for m in metas], "page": page,
+                    "has_more": len(metas) >= CINEMETA_PAGE * 0.9, "total": None}
+        kind = "movie" if type_ == "movie" else "tv"
+        datef = "primary_release_date" if kind == "movie" else "first_air_date"
+        params = await self._explore_params(type_, f)
+        params.update({"sort_by": EXPLORE_SORTS[sort].format(date=datef), "page": page,
+                       "include_adult": "false"})
+        data = await self._tmdb(f"/discover/{kind}", ttl=3 * 3600, **params)
+        items = [x for x in (self._norm_tmdb(i, type_) for i in data.get("results", [])) if x]
+        return {"items": items, "page": page, "has_more": page < min(data.get("total_pages", 1), 500),
+                "total": data.get("total_results")}
+
+    async def _explore_params(self, type_: str, f: dict) -> dict:
+        kind = "movie" if type_ == "movie" else "tv"
+        datef = "primary_release_date" if kind == "movie" else "first_air_date"
+        sort = f.get("sort") or "popular"
+        p: dict = {}
+        # several genres must all match; virtual genres bring keywords / language along
+        ids, keywords = [], []
+        for g in f.get("genres") or []:
+            gp = await self._genre_params(g)
+            ids += [x for x in str(gp.get("with_genres", "")).split(",") if x]
+            if "with_keywords" in gp:
+                keywords.append(gp["with_keywords"])
+            if "with_original_language" in gp:
+                p["with_original_language"] = gp["with_original_language"]
+        if ids:
+            p["with_genres"] = ",".join(dict.fromkeys(ids))
+        if keywords:
+            p["with_keywords"] = "|".join(keywords)
+        lo, hi = f.get("year_from"), f.get("year_to")
+        today = date.today().isoformat()
+        if lo:
+            p[f"{datef}.gte"] = f"{lo}-01-01"
+        if hi:
+            p[f"{datef}.lte"] = f"{hi}-12-31"
+        if sort == "newest":  # not the announced-but-unreleased
+            p[f"{datef}.lte"] = min(p.get(f"{datef}.lte", "9999"), today)
+        for key, name in (("rating_min", "vote_average.gte"), ("runtime_min", "with_runtime.gte"),
+                          ("runtime_max", "with_runtime.lte"), ("lang", "with_original_language"),
+                          ("country", "with_origin_country"), ("votes_max", "vote_count.lte")):
+            if f.get(key):
+                p[name] = f[key]
+        if f.get("person"):
+            if kind != "movie":  # TMDB cannot filter series by person
+                raise ValueError(_("Actors and directors can filter films only"))
+            p[{"cast": "with_cast", "crew": "with_crew"}.get(f.get("role"), "with_people")] = f["person"]
+        if f.get("providers"):
+            p.update({"with_watch_providers": "|".join(str(x) for x in f["providers"]),
+                      "watch_region": self.region, "with_watch_monetization_types": "flatrate|free|ads"})
+        # a floor on votes keeps one-vote wonders off the top; narrow searches need a lower one
+        narrow = bool(f.get("lang") or f.get("country") or f.get("providers") or f.get("genres")
+                      or (hi and hi < 1980))
+        floor = {"popular": 10, "rated": 300 if kind == "movie" else 150, "newest": 10, "oldest": 30,
+                 "voted": 10}[sort]
+        if sort == "rated" and narrow:
+            floor = 60
+        if f.get("rating_min"):
+            floor = max(floor, 30 if narrow else 100)
+        if f.get("person"):
+            floor = 0
+        if f.get("votes_min") is not None:
+            floor = f["votes_min"]
+        if floor:
+            p["vote_count.gte"] = floor
+        return p
+
+    async def surprise(self, type_: str, f: dict) -> list[dict]:
+        """A random page of well liked titles matching the filters (the caller picks one)."""
+        f = {**f, "sort": "popular"}
+        if self.provider == "tmdb":
+            f.setdefault("rating_min", 6.5)
+            f.setdefault("votes_min", 200)
+        first = await self.explore(type_, f, 1)
+        pages = 1
+        if self.provider == "tmdb":
+            pages = max(1, min(((first.get("total") or 0) + 19) // 20, 60))
+        elif first["has_more"]:
+            pages = 8
+        page = random.randint(1, pages)
+        items = (await self.explore(type_, f, page))["items"] if page > 1 else first["items"]
+        items = list(items or first["items"])
+        random.shuffle(items)
+        return items
+
+    async def search_all(self, query: str, page: int = 1) -> dict:
+        """Titles and people: {items, people, page, has_more}."""
+        page = max(1, min(page, 500))
+        if self.provider != "tmdb":
+            # its search answers everything at once: asking for more pages only repeats it
+            return {"items": await self.search(query), "people": [], "page": 1, "has_more": False}
+        data = await self._tmdb("/search/multi", ttl=3600, query=query, include_adult="false", page=page)
+        results = data.get("results", [])
+        items = [x for x in (self._norm_tmdb(i) for i in results) if x]
+        items.sort(key=lambda i: -(i.get("votes") or 0) * (2 if i["poster"] else 1))
+        people = [_norm_person(i) for i in results if i.get("media_type") == "person"]
+        return {"items": items, "people": people, "page": page,
+                "has_more": page < min(data.get("total_pages", 1), 500)}
+
+    async def search_people(self, query: str) -> list[dict]:
+        if self.provider != "tmdb":
+            return []
+        data = await self._tmdb("/search/person", ttl=3600, query=query, include_adult="false")
+        return [_norm_person(i) for i in data.get("results", [])[:20]]
+
+    async def person(self, pid: int) -> dict:
+        """Photo, biography and filmography, split into directed / acted / written / as themselves."""
+        if self.provider != "tmdb":
+            raise KeyError(_("People need a TMDB key"))
+        d = await self._tmdb(f"/person/{pid}", ttl=24 * 3600, append_to_response="combined_credits,translations")
+        bio = d.get("biography") or next(
+            (t["data"].get("biography") for t in (d.get("translations") or {}).get("translations", [])
+             if t.get("iso_639_1") == "en" and t.get("data", {}).get("biography")), "")
+        groups: dict[str, dict] = {"directed": {}, "acted": {}, "written": {}, "self": {}}
+
+        def add(group, credit, note):
+            item = self._norm_tmdb(credit)
+            if not item or credit.get("adult"):
+                return
+            key = (item["type"], item["id"])
+            have = groups[group].get(key)
+            if have:  # one title, several jobs or characters
+                if note and note not in have["note"].split(", "):
+                    have["note"] = ", ".join(x for x in (have["note"], note) if x)
+                return
+            item["note"] = note
+            for big in ("overview", "backdrop"):
+                item.pop(big, None)
+            groups[group][key] = item
+
+        credits = d.get("combined_credits") or {}
+        for c in credits.get("cast", []):
+            role = (c.get("character") or "").strip()
+            own = SELF_RE.match(role) or APPEARANCE_GENRES & set(c.get("genre_ids") or [])
+            add("self" if own else "acted", c, role)
+        for c in credits.get("crew", []):
+            job = c.get("job") or ""
+            if job in ("Director", "Series Director", "Creator"):
+                add("directed", c, "")
+            elif c.get("department") == "Writing":
+                add("written", c, "")
+        return {"id": pid, "name": d.get("name") or "", "bio": bio or "",
+                "photo": IMG + "h632" + d["profile_path"] if d.get("profile_path") else None,
+                "department": d.get("known_for_department"), "birthday": d.get("birthday"),
+                "deathday": d.get("deathday"), "place": d.get("place_of_birth"),
+                "groups": {k: list(v.values()) for k, v in groups.items()}}
+
+    async def similar(self, type_: str, id_: str, page: int = 1) -> dict:
+        page = max(1, min(page, 500))
+        if self.provider != "tmdb" or not id_.startswith("tmdb:"):
+            return {"items": [], "page": page, "has_more": False}
+        kind = "movie" if type_ == "movie" else "tv"
+        base = f"/{kind}/{int(id_.split(':', 1)[1])}"
+        data = await self._tmdb(base + "/recommendations", ttl=12 * 3600, page=page)
+        if not data.get("total_results"):
+            data = await self._tmdb(base + "/similar", ttl=12 * 3600, page=page)
+        items = [x for x in (self._norm_tmdb(i, type_) for i in data.get("results", [])) if x]
+        return {"items": items, "page": page, "has_more": page < min(data.get("total_pages", 1), 500)}
+
+    async def collection(self, cid: int) -> dict:
+        """A saga: {id, name, overview, items} in release order."""
+        if self.provider != "tmdb":
+            raise KeyError(_("unknown list"))
+        d = await self._tmdb(f"/collection/{cid}", ttl=24 * 3600, persist=True)
+        items = [x for x in (self._norm_tmdb(i, "movie") for i in d.get("parts", [])) if x]
+        items.sort(key=lambda i: i["release_date"] or "9999")
+        return {"id": cid, "name": d.get("name") or "", "overview": d.get("overview") or "", "items": items}
+
     # -- details ----------------------------------------------------------------------
 
     async def details(self, type_: str, id_: str) -> dict:
@@ -380,7 +592,7 @@ class Metadata:
     async def _tmdb_details(self, type_: str, tid: str) -> dict:
         kind = "movie" if type_ == "movie" else "tv"
         d = await self._tmdb(f"/{kind}/{tid}", ttl=12 * 3600, persist=True,
-                             append_to_response="external_ids,videos,credits,translations,release_dates",
+                             append_to_response="external_ids,videos,credits,translations,release_dates,recommendations",
                              include_video_language="it,en,null")
         item = self._norm_tmdb(d, type_)
         item["imdb_id"] = (d.get("external_ids") or {}).get("imdb_id") or d.get("imdb_id")
@@ -397,6 +609,16 @@ class Metadata:
         item["cast"] = [c["name"] for c in (d.get("credits") or {}).get("cast", [])[:8]]
         item["status"] = d.get("status")
         item["genres"] = [g["name"] for g in d.get("genres", [])]
+        item["genre_ids"] = [str(g["id"]) for g in d.get("genres", []) if g.get("id") is not None]
+        credits = d.get("credits") or {}
+        bosses = (d.get("created_by") or []) if type_ == "series" else [
+            c for c in credits.get("crew", []) if c.get("job") == "Director"]
+        item["directors"] = [_credit(c) for c in bosses[:4]]
+        item["people"] = [_credit(c) for c in credits.get("cast", [])[:20]]
+        col = d.get("belongs_to_collection")
+        item["collection"] = {"id": col["id"], "name": col.get("name") or ""} if col else None
+        item["similar"] = [x for x in (self._norm_tmdb(i, type_)
+                                       for i in (d.get("recommendations") or {}).get("results", [])[:12]) if x]
         if type_ == "movie":
             item["runtime"] = d.get("runtime")
             item["digital_release"] = _digital_release(d, self.region)
@@ -422,6 +644,9 @@ class Metadata:
         tr = (d.get("trailers") or [{}])[0].get("source")
         item["trailer"] = f"https://www.youtube.com/watch?v={tr}" if tr else None
         item["cast"] = (d.get("cast") or [])[:8]
+        item["directors"] = [{"id": None, "name": n} for n in (d.get("director") or [])[:4]]
+        item["people"] = [{"id": None, "name": n} for n in item["cast"]]
+        item["collection"], item["similar"] = None, []
         item["runtime"] = d.get("runtime")
         item["status"] = d.get("status")
         if type_ == "series":
@@ -458,6 +683,18 @@ class Metadata:
                         "overview": v.get("overview") or v.get("description") or "",
                         "air_date": (v.get("released") or v.get("firstAired") or "")[:10] or None,
                         "still": v.get("thumbnail")} for v in eps), key=lambda e: e["episode"])
+
+
+def _credit(c: dict) -> dict:
+    return {"id": c.get("id"), "name": c.get("name") or "", "character": c.get("character") or "",
+            "photo": IMG + "w185" + c["profile_path"] if c.get("profile_path") else None}
+
+
+def _norm_person(p: dict) -> dict:
+    return {"id": p["id"], "name": p.get("name") or "",
+            "photo": IMG + "w185" + p["profile_path"] if p.get("profile_path") else None,
+            "department": p.get("known_for_department"),
+            "known_for": [x for x in ((k.get("title") or k.get("name")) for k in p.get("known_for") or []) if x][:3]}
 
 
 def _uniq(xs):

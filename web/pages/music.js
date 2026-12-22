@@ -1,14 +1,16 @@
 // Music: your Navidrome library, discovery on MusicBrainz, tracker downloads and playback on the house
 // speakers (hub/plugins/music/). Route: #/music.
-// Tabs: Library | Discover (charts, new releases, search) | Downloads. A mini-player bar sits above the app tab bar. Playback goes either to
+// One search box over library + catalogues; tabs: Library | Discover (explore, charts) | Downloads. Endless lists
+// live in music_feed.js. Sub routes: library|discover|downloads, search/<q>/<kind>, explore/<feed>/…, output/<id>. A mini-player bar sits above the app tab bar. Playback goes either to
 // this phone (<audio> on the proxied stream) or to an AirPlay output (the hub streams and keeps the queue).
 import { api, h, icon, toast, ensureCss, act, fmt, t, sheet, debounce, locale, registerLocalPlayer, nowBarChanged } from "../app.js";
+import { feed, chunked, forget } from "./music_feed.js";
 
 const P = (path, opts) => api(`p/music/${path}`, opts);
 const KEY = "casa.music.view";
 const PHONE = "phone";
 const LISTS = () => [["newest", t("New")], ["recent", t("Recent")], ["frequent", t("Most played")],
-  ["random", t("Random")], ["alphabeticalByName", t("A–Z")], ["artists", t("Artists")], ["genres", t("Genres")],
+  ["random", t("Random")], ["alphabeticalByName", t("A–Z")], ["artists", t("Artists")], ["genres", t("Genres")], ["years", t("Years")],
   ["history", t("Listens")]];
 
 let view = { tab: "library", list: "newest", dtab: "artist", output: PHONE };
@@ -18,9 +20,9 @@ const saveView = () => { try { localStorage.setItem(KEY, JSON.stringify(view)); 
 let root = null;
 const els = {};
 let hist = { recent: [], top: [], stats: null, kind: "track", days: 30, topBusy: false };
-let lib = { albums: [], artists: [], genres: [], genre: "", configured: true, error: "", loaded: false, search: null, searchError: "" };
-let query = "";
-const dx = { q: "", artists: [], albums: [], dzArtists: [], dzAlbums: [], busy: false, searched: false, error: "", fallback: false };
+let lib = { artists: [], genres: [], genre: "", decade: 0, configured: true, error: "", loaded: false };
+let query = "", searchKind = "all";
+let sub = null;                        // ["new"] / ["genre", id] …: an explore view instead of the tabs
 let downloads = [];
 const seen = new Map();
 let outputs = { list: [], default: "", loaded: false };
@@ -62,6 +64,15 @@ function chip(label, count, on, fn) {
 
 const put = (el, ...kids) => el.replaceChildren(...kids.flat().filter((x) => x != null && x !== false));
 const section = (title, count) => h("h3.mu-section", title, count != null ? h("span.mu-count", fmt.num(count)) : null);
+
+// sheets belong to the route they were opened on
+const openSheets = new Set();
+function msheet(title, content, opts = {}) {
+  let s = null;
+  s = sheet(title, content, { ...opts, onClose: () => { openSheets.delete(s); opts.onClose?.(); } });
+  openSheets.add(s);
+  return s;
+}
 
 // ---- player (this phone, or an AirPlay output driven by the hub) ---------------------------------
 
@@ -294,44 +305,37 @@ let libSeq = 0;
 async function loadLibrary() {
   const my = ++libSeq;           // a slower answer for a list you already left must not fill the new one
   const stale = () => my !== libSeq;
+  const whole = view.list === "artists" || view.list === "history" || (view.list === "genres" && !lib.genre);
+  if (!whole) { lib.loaded = true; drawLibrary(); return; }        // the album lists load themselves, page by page
   try {
     if (view.list === "artists") {
       const r = (await P("artists")).artists || [];
       if (stale()) return;
       lib.artists = r;
-      lib.configured = true;
     } else if (view.list === "history") {
       const [r, tp, st] = await Promise.all([P("listens/recent?limit=20"), P(`listens/top?kind=${hist.kind}&days=${hist.days}&limit=15`),
         P("listens/stats")]);
       if (stale()) return;
       hist.recent = r.listens || []; hist.top = tp.top || []; hist.stats = st;
-      lib.configured = true;
-    } else if (view.list === "genres" && !lib.genre) {
+    } else {
       const r = (await P("genres")).genres || [];
       if (stale()) return;
       lib.genres = r;
-      lib.configured = true;
-    } else if (view.list === "genres") {
-      const d = await P(`albums?type=byGenre&genre=${encodeURIComponent(lib.genre)}&size=100`);
-      if (stale()) return;
-      lib.albums = d.albums || []; lib.configured = d.configured !== false;
-    } else {
-      const d = await P(`albums?type=${encodeURIComponent(view.list)}&size=${view.list === "alphabeticalByName" ? 100 : 36}`);
-      if (stale()) return;
-      lib.albums = d.albums || []; lib.configured = d.configured !== false;
     }
-    lib.error = "";
+    lib.configured = true; lib.error = "";
   } catch (e) {
     if (stale()) return;
     lib.error = e.message;
     if (view.list === "artists") lib.artists = [];
     else if (view.list === "history") { hist.recent = []; hist.top = []; }
-    else if (view.list === "genres" && !lib.genre) lib.genres = [];
-    else lib.albums = [];     // never show a list of another view next to an error
+    else lib.genres = [];
   }
   lib.loaded = true;
   drawLibrary();
 }
+
+/** The library changed (a download, an edit): drop what was loaded. */
+function refreshLibrary() { forget("lib:"); lib.loaded = false; lib.artists = []; lib.genres = []; return loadLibrary(); }
 
 async function loadOutputs(scan = false) {
   try {
@@ -370,7 +374,7 @@ async function loadDownloads() {
   const sig = JSON.stringify([downloads.map((d) => [d.hash, d.state, Math.round((d.progress || 0) * 100), d.rate ? 1 : 0, d.error || "", d.eta || 0]), dlError]);
   if (sig !== dlSig || before !== dlError) { dlSig = sig; drawDownloads(); }
   drawTabs();
-  if (finished) { toast(t("A download was added to your library")); loadLibrary(); }
+  if (finished) { toast(t("A download was added to your library")); refreshLibrary(); }
 }
 const activeDl = () => downloads.filter((d) => d.state === "downloading" || d.state === "importing");
 
@@ -413,7 +417,7 @@ function songRow(s) {
 
 function emptyCard() {
   if (!lib.loaded) return h("div.empty", h("span.spin"));
-  if (!lib.configured || (lib.error && !lib.albums.length && !lib.artists.length && !lib.genres.length)) {
+  if (!lib.configured || (lib.error && !lib.artists.length && !lib.genres.length)) {
     return h("div.mu-card.mu-center", h("div.mu-ico", ic("music")),
       h("b", lib.configured ? t("The library is not reachable") : t("Connect your library")),
       h("p.muted", lib.error || t("Music uses Navidrome. Enter its address, user and password in the settings.")),
@@ -424,37 +428,75 @@ function emptyCard() {
     h("button.primary.lg", { onclick: () => setTab("discover") }, icon("search"), t("Discover")));
 }
 
+const PER_PAGE = 36;
+/** One endless grid of library albums; `path(offset)` is the request. */
+function libGrid(key, path, random = false) {
+  const box = h("div.mu-grid");
+  const ids = new Set();
+  const load = async (c) => {
+    const off = c || 0;
+    let d;
+    try { d = await P(path(off)); } catch (e) {
+      if (off) throw e;                                  // further down: the list offers to try again
+      lib.error = e.message; lib.loaded = true;
+      setTimeout(() => forget(`lib:${key}`), 0);          // the card says what is wrong; do not remember "empty"
+      return { items: [], next: null };
+    }
+    lib.configured = d.configured !== false; lib.error = "";
+    const list = d.albums || [];
+    const news = list.filter((a) => !ids.has(a.id));
+    news.forEach((a) => ids.add(a.id));
+    // a random list has no real pages: stop when a page brings nothing new
+    return { items: list, next: list.length === PER_PAGE && (!random || news.length) ? off + PER_PAGE : null };
+  };
+  const f = feed({ key: `lib:${key}`, load, node: albumTile, box, skeleton: () => skelTiles("album", 6), empty: emptyCard });
+  return [box, f.foot];
+}
+
+const decades = () => { const y = new Date().getFullYear(); const out = []; for (let d = Math.floor(y / 10) * 10; d >= 1950; d -= 10) out.push(d); return out; };
+const backRow = (title, fn, extra) => h("div.mu-gback", h("button.icon.ghost", { "aria-label": t("Back"), onclick: fn }, icon("left")),
+  h("h3", title), extra || null);
+
+async function surprise() {
+  const a = await P("explore/random");
+  await openAlbum(a.id);
+}
+
 function drawLibrary() {
   if (!root?.isConnected) return;
-  put(els.chips, ...LISTS().map(([k, l]) => chip(l, null, !query && view.list === k, () => {
-    view.list = k; lib.genre = ""; query = ""; els.q.value = ""; lib.search = null; saveView(); lib.loaded = false; drawLibrary(); loadLibrary();
+  put(els.chips, ...LISTS().map(([k, l]) => chip(l, null, view.list === k, () => {
+    if (k === "random") forget("lib:random");             // tapping it again shuffles
+    view.list = k; lib.genre = ""; lib.decade = 0; saveView(); lib.loaded = false; drawLibrary(); loadLibrary();
   })));
-  if (query.trim().length >= 2 && lib.search) {
-    const s = lib.search;
-    const out = [];
-    if (s.artists.length) out.push(section(t("Artists"), s.artists.length), h("div.mu-card.mu-list", s.artists.map(artistRow)));
-    if (s.albums.length) out.push(section(t("Albums"), s.albums.length), h("div.mu-grid", s.albums.map(albumTile)));
-    if (s.songs.length) out.push(section(t("Songs"), s.songs.length), h("div.mu-card.mu-list", s.songs.map(songRow)));
-    put(els.body, ...(out.length ? out : [h("div.empty", t("No results."))]));
-    return;
-  }
   if (view.list === "history") { drawHistory(); return; }
+  const go = () => { lib.loaded = false; drawLibrary(); loadLibrary(); };
   if (view.list === "genres") {
     if (!lib.genre) {
       put(els.body, lib.genres.length ? h("div.mu-grid.mu-ggrid", lib.genres.map((g) => genreTile(g.name, null, g.albums, () => {
-        lib.genre = g.name; lib.albums = []; lib.loaded = false; drawLibrary(); loadLibrary();
+        lib.genre = g.name; go();
       }))) : emptyCard());
       return;
     }
-    put(els.body, h("div.mu-gback", h("button.icon.ghost", { "aria-label": t("Back"), onclick: () => {
-      lib.genre = ""; lib.loaded = false; drawLibrary(); loadLibrary();
-    } }, icon("left")), h("h3", lib.genre), h("span.mu-count", t("{n} albums", { n: lib.albums.length }))),
-    lib.albums.length ? h("div.mu-grid", lib.albums.map(albumTile)) : emptyCard());
+    put(els.body, backRow(lib.genre, () => { lib.genre = ""; go(); }),
+      libGrid(`genre:${lib.genre}`, (off) => `albums?type=byGenre&genre=${enc(lib.genre)}&size=${PER_PAGE}&offset=${off}`));
+    return;
+  }
+  if (view.list === "years") {
+    if (!lib.decade) {
+      put(els.body, h("div.mu-grid.mu-ggrid", decades().map((d) => genreTile(`${d}`, null, null, () => { lib.decade = d; go(); }))));
+      return;
+    }
+    put(els.body, backRow(`${lib.decade} – ${lib.decade + 9}`, () => { lib.decade = 0; go(); }),
+      libGrid(`years:${lib.decade}`, (off) => `explore/library?from=${lib.decade}&to=${lib.decade + 9}&offset=${off}`));
     return;
   }
   if (view.list === "artists") {
-    put(els.body, lib.artists.length ? h("div.mu-card.mu-list", lib.artists.map(artistRow)) : emptyCard());
-  } else put(els.body, lib.albums.length ? h("div.mu-grid", lib.albums.map(albumTile)) : emptyCard());
+    put(els.body, lib.artists.length ? chunked(lib.artists, artistRow, h("div.mu-card.mu-list")) : emptyCard());
+    return;
+  }
+  put(els.body,
+    h("button.mu-surprise", { onclick: (e) => act(surprise, e.currentTarget) }, ic("shuffle"), t("Random album")),
+    libGrid(view.list, (off) => `albums?type=${enc(view.list)}&size=${PER_PAGE}&offset=${off}`, view.list === "random"));
 }
 
 const listenPlay = (x) => playTracks([{ id: x.song_id, title: x.title, artist: x.artist, album: x.album, album_id: x.album_id,
@@ -474,7 +516,7 @@ function topRow(x, rank) {
     h("span.mu-row-t", h("b", x.name), sub ? h("span.mu-meta", sub) : null)];
   const go = hist.kind === "track" ? () => listenPlay({ song_id: x.id, title: x.name, artist: x.artist, album: x.album, album_id: x.album_id, cover: x.cover })
     : hist.kind === "album" ? () => openAlbum(x.id)
-      : () => { query = x.name; els.q.value = x.name; doSearch(); };
+      : () => { location.hash = `#/music/search/${enc(x.name)}`; };
   return h("div.mu-prow", hist.kind === "track" ? { "data-tid": x.id } : {},
     h("button.mu-prow-main", { onclick: go }, main),
     h("span.mu-meta.mu-dur.mu-plays", `▶ ${fmt.num(x.plays)}`));
@@ -492,7 +534,7 @@ async function loadTop() {
 }
 
 function drawHistory() {
-  if (!root?.isConnected || view.list !== "history" || query.trim().length >= 2) return;
+  if (!root?.isConnected || view.list !== "history") return;
   const kinds = [["track", t("Songs")], ["album", t("Albums")], ["artist", t("Artists")]];
   const periods = [[7, t("7 days")], [30, t("30 days")], [365, t("Year")], [0, t("All time")]];
   const st = hist.stats;
@@ -510,24 +552,11 @@ function drawHistory() {
   markPlaying();
 }
 
-const doSearch = debounce(async () => {
-  const q = query.trim();
-  if (q.length < 2) { lib.search = null; drawLibrary(); return; }
-  put(els.body, h("div.empty", h("span.spin")));
-  lib.searchError = "";
-  let found = null;
-  try { found = await P(`search?q=${encodeURIComponent(q)}`); } catch (e) { lib.searchError = e.message; }
-  if (q !== query.trim()) return;                                  // the box changed meanwhile
-  lib.search = found;
-  if (lib.searchError) { put(els.body, inlineError(lib.searchError, doSearch)); return; }
-  drawLibrary();
-}, 350);
-
 // ---- album + artist sheets ------------------------------------------------------------------
 
 async function openAlbum(id) {
   stopPreview();
-  const s = sheet("", [h("div.mu-empty-s", h("span.spin"))]);
+  const s = msheet("", [h("div.mu-empty-s", h("span.spin"))]);
   s.el.parentElement.classList.add("mu-sheet");
   let a;
   try { a = await P(`album/${encodeURIComponent(id)}`); } catch (e) { sheetError(s, e.message, () => { s.close(); openAlbum(id); }); return; }
@@ -578,7 +607,7 @@ async function openAlbum(id) {
     h("div.row.mu-manage-row", manage, h("div.spacer"),
       h("button", { onclick: () => openEdit(id, a, s) }, icon("edit"), t("Edit")),
       h("button", { onclick: () => openMergeWith(id, a, s) }, ic("list"), t("Merge with…")),
-      h("button.danger", { onclick: () => confirmLibDelete("album", id, a.name, () => { s.close(); loadLibrary(); }) },
+      h("button.danger", { onclick: () => confirmLibDelete("album", id, a.name, () => { s.close(); refreshLibrary(); }) },
         icon("trash"), t("Delete album"))),
     tracksBox);
   markPlaying();
@@ -614,7 +643,7 @@ function jobUi() {
 
 /** Delete a song or album from the library (the files on the NAS), after showing exactly what goes. */
 async function confirmLibDelete(kind, id, name, done) {
-  const s = sheet(kind === "album" ? t("Delete album") : t("Delete song"), [h("div.mu-empty-s", h("span.spin"))]);
+  const s = msheet(kind === "album" ? t("Delete album") : t("Delete song"), [h("div.mu-empty-s", h("span.spin"))]);
   let info;
   try { info = await P(`library/${kind}/${encodeURIComponent(id)}/files`); }
   catch (e) { sheetError(s, e.message, () => { s.close(); confirmLibDelete(kind, id, name, done); }); return; }
@@ -647,12 +676,12 @@ async function confirmLibDelete(kind, id, name, done) {
 function reopenAlbum(r, parent) {
   toast(t("Done: {n} files updated", { n: r.changed }));
   parent?.close();
-  loadLibrary();
+  refreshLibrary();
   openAlbum(r.album_id);
 }
 
 async function openEdit(id, a, parent) {
-  const s = sheet(t("Edit album"), [h("div.mu-empty-s", h("span.spin"))]);
+  const s = msheet(t("Edit album"), [h("div.mu-empty-s", h("span.spin"))]);
   let info;
   try { info = await P(`library/album/${encodeURIComponent(id)}/tags`); }
   catch (e) { sheetError(s, e.message, () => { s.close(); openEdit(id, a, parent); }); return; }
@@ -682,7 +711,7 @@ async function openEdit(id, a, parent) {
 }
 
 async function confirmMergeDiscs(id, sib, parent) {
-  const s = sheet(t("Merge the discs"), []);
+  const s = msheet(t("Merge the discs"), []);
   const ui = jobUi();
   const cancel = h("button", { onclick: () => s.close() }, t("Cancel"));
   const go = h("button.primary", { onclick: async () => {
@@ -697,7 +726,7 @@ async function confirmMergeDiscs(id, sib, parent) {
 }
 
 async function openMergeWith(id, a, parent) {
-  const s = sheet(t("Merge with…"), [h("div.mu-empty-s", h("span.spin"))]);
+  const s = msheet(t("Merge with…"), [h("div.mu-empty-s", h("span.spin"))]);
   let list;
   try { list = ((await P(`artist/${encodeURIComponent(a.artist_id)}`)).list || []).filter((x) => x.id !== id); }
   catch (e) { sheetError(s, e.message, () => { s.close(); openMergeWith(id, a, parent); }); return; }
@@ -710,7 +739,7 @@ async function openMergeWith(id, a, parent) {
 
 function confirmMerge(id, a, target, parent, prev) {
   prev.close();
-  const s = sheet(t("Merge albums"), []);
+  const s = msheet(t("Merge albums"), []);
   const disc = h("select", h("option", { value: "auto" }, t("Next disc")),
     [1, 2, 3, 4, 5, 6].map((n) => h("option", { value: String(n) }, t("Disc {n}", { n }))));
   const ui = jobUi();
@@ -728,7 +757,7 @@ function confirmMerge(id, a, target, parent, prev) {
 
 async function openArtist(id, name) {
   stopPreview();
-  const s = sheet(name, [h("div.mu-empty-s", h("span.spin"))]);
+  const s = msheet(name, [h("div.mu-empty-s", h("span.spin"))]);
   s.el.parentElement.classList.add("mu-sheet");
   let a;
   try { a = await P(`artist/${encodeURIComponent(id)}`); } catch (e) { sheetError(s, e.message, () => { s.close(); openArtist(id, name); }); return; }
@@ -768,7 +797,7 @@ function mbRow(g, artistName, parent) {
 }
 
 async function openMbArtist(a) {
-  const s = sheet(a.name, [h("div.empty", h("span.spin"))]);
+  const s = msheet(a.name, [h("div.empty", h("span.spin"))]);
   s.el.parentElement.classList.add("mu-sheet");
   try {
     const d = await P(`mb/discography/${a.mbid}?name=${encodeURIComponent(a.name)}`);
@@ -787,7 +816,7 @@ async function openMbArtist(a) {
 
 async function openMbAlbum(g) {
   const tl = h("div.mu-tracks", h("div.empty", h("span.spin")));
-  const s = sheet("", [
+  const s = msheet("", [
     h("div.mu-ahead", mbCover(g.mbid, g.title, ".big"),
       h("div.mu-ainfo", h("div.mu-dtitle", g.title), h("div.mu-sub", g.artist),
         h("div.mu-meta", joinMeta(g.year, g.type)),
@@ -810,17 +839,9 @@ async function openMbAlbum(g) {
 // can open the full MusicBrainz discography (owned / missing) and the tracker search.
 
 const enc = encodeURIComponent;
-const RAILS = () => [
-  { key: "top_it", title: t("Top in Italy"), kind: "album" },
-  { key: "chart_albums", title: t("Albums of the moment"), kind: "album" },
-  { key: "chart_artists", title: t("Artists of the moment"), kind: "artist" },
-  { key: "new", title: t("New releases"), kind: "album" },
-  { key: "chart_tracks", title: t("Songs of the moment"), kind: "track" },
-];
 const RAIL_TTL = 5 * 60 * 1000;
-const dsc = { rails: {}, errors: {}, busy: {}, at: {}, genres: null, genre: "", genreData: null, genreErr: "", genreBusy: false, gAll: false };
-els.rails = {};
-let searchToken = 0;
+const dsc = { genres: null, gAll: false };
+let facets = null;
 
 const shortNum = (n) => {
   try { return new Intl.NumberFormat(locale(), { notation: "compact", maximumFractionDigits: 1 }).format(n); } catch { return fmt.num(n); }
@@ -894,9 +915,18 @@ function dTile(a, withYear = false, hideArtist = false) {
 
 function aTile(a) {
   return h("button.mu-tile.mu-at", { onclick: () => openDzArtist(a.id, a.name), "aria-label": a.name },
-    cover(a.picture, a.name, ".round"),
+    h("div.mu-covwrap", cover(a.picture, a.name, ".round"), a.owned ? h("span.mu-own.mu-corner", { title: t("In your library") }, icon("check")) : null),
     h("div.mu-title", a.name),
-    h("div.mu-meta", a.fans ? t("{n} fans", { n: shortNum(a.fans) }) : " "));
+    h("div.mu-meta", a.because ? t("Like {name}", { name: a.because }) : a.fans ? t("{n} fans", { n: shortNum(a.fans) }) : " "));
+}
+
+/** A MusicBrainz album as a tile: opening it finds the Deezer page (previews), else offers the trackers. */
+function xTile(g) {
+  return h("button.mu-tile.mu-dt", { onclick: () => (g.owned ? openAlbum(g.owned) : openDzAlbum({ title: g.title, artist: g.artist, year: g.year })),
+    "aria-label": joinMeta(g.title, g.artist) },
+    h("div.mu-covwrap", mbCover(g.mbid, g.title), g.owned ? h("span.mu-badge", icon("check"), h("span", t("In your library"))) : null),
+    h("div.mu-title", g.title),
+    h("div.mu-meta", joinMeta(g.artist, g.year)));
 }
 
 function trackRow(tr, rank) {
@@ -917,151 +947,305 @@ const skelTiles = (kind, n = 5) => Array.from({ length: n }, () =>
 const skelRows = () => h("div.mu-card.mu-list", Array.from({ length: 4 }, () =>
   h("div.mu-prow.mu-skel", h("div.mu-cov.sm"), h("div.mu-row-t", h("div.mu-sk-l"), h("div.mu-sk-s")))));
 
-function paintRail(key) {
-  const box = els.rails[key];
-  const def = RAILS().find((r) => r.key === key);
-  if (!box || !def) return;
-  const items = dsc.rails[key];
-  box.hidden = false;
-  if (items?.length) {
-    const shown = def.kind === "track" ? items.slice(0, 8) : items;
-    put(box, railHead(def.title),
-      def.kind === "track" ? h("div.mu-card.mu-list", shown.map((x, i) => trackRow(x, i + 1)))
-        : h("div.mu-rail" + (def.kind === "artist" ? ".round" : ""), shown.map((x) => (def.kind === "artist" ? aTile(x) : dTile(x)))));
-  } else if (dsc.busy[key]) {
-    put(box, railHead(def.title), def.kind === "track" ? skelRows() : h("div.mu-rail" + (def.kind === "artist" ? ".round" : ""), skelTiles(def.kind)));
-  } else if (dsc.errors[key]) {
-    put(box, railHead(def.title), inlineError(dsc.errors[key], () => loadRail(key, true)));
-  } else box.hidden = !!items;          // loaded and empty: nothing to show
+/** A feed of the hub (explore/feed/<name>) as an endless grid, list or rail. */
+function xfeed(name, params, { box, node, skeleton, empty, horizontal = false, onEmpty }) {
+  const qs = new URLSearchParams(params).toString();
+  const load = (cursor) => {
+    const p = new URLSearchParams(params);
+    if (cursor != null) p.set("cursor", cursor);
+    return P(`explore/feed/${name}?${p}`);
+  };
+  return feed({ key: `x:${name}?${qs}`, load, node, box, skeleton, empty, horizontal, onEmpty });
 }
 
-async function loadRail(key, force = false) {
-  if (dsc.busy[key]) return;
-  if (!force && dsc.rails[key] && Date.now() - dsc.at[key] < RAIL_TTL) return;
-  dsc.busy[key] = true; dsc.errors[key] = "";
-  paintRail(key);
-  try {
-    const d = await P(`discover?rails=${key}`);
-    const r = (d.rails || []).find((x) => x.key === key);
-    if (r) { dsc.rails[key] = r.items || []; dsc.at[key] = Date.now(); }
-    dsc.errors[key] = r ? "" : (d.errors?.[key] || t("Something went wrong"));
-  } catch (e) { dsc.errors[key] = e.message; }
-  dsc.busy[key] = false;
-  paintRail(key);
+const grid = (name, params = {}, node = (a) => dTile(a, true), kind = "album") => {
+  const box = h("div.mu-grid" + (kind === "artist" ? ".three.mu-agrid" : ""));
+  return [box, xfeed(name, params, { box, node, skeleton: () => skelTiles(kind, 6) }).foot];
+};
+const trackList = (name, params = {}) => {
+  const box = h("div.mu-card.mu-list.mu-grow");
+  return [box, xfeed(name, params, { box, node: (x) => trackRow(x) }).foot];
+};
+
+// -- Discover tab: the ways to explore, genre tiles, rails ---------------------------------------------
+
+const RAILS = () => [
+  { feed: "top_it", title: t("Top in Italy"), kind: "album", to: "top_it" },
+  { feed: "albums", title: t("Albums of the moment"), kind: "album", to: "albums" },
+  { feed: "artists", title: t("Artists of the moment"), kind: "artist", to: "artists" },
+  { feed: "new", title: t("New releases"), kind: "album", to: "new" },
+  { feed: "tracks", title: t("Songs of the moment"), kind: "track", to: "tracks" },
+];
+
+const goX = (...parts) => { location.hash = `#/music/explore/${parts.map(enc).join("/")}`; };
+
+function exploreCards() {
+  const card = (ico, title, help, ...to) => h("button.mu-xcard", { onclick: () => goX(...to) }, h("span.mu-ico-sm", ico),
+    h("span.mu-row-t", h("b", title), h("span.mu-meta", help)));
+  return h("div.mu-xcards",
+    card(ic("music"), t("For you"), t("Because of what you listen to"), "foryou"),
+    card(icon("refresh"), t("New releases"), t("Charts and your artists"), "new"),
+    card(ic("list"), t("Genres and years"), t("Old and new, down to sub-genres"), "years", "-", "-"),
+    card(icon("users"), t("Similar artists"), t("That you do not have yet"), "similar"),
+    card(icon("download"), t("Missing albums"), t("From artists you own"), "missing"));
+}
+
+function railSection(def) {
+  const box = h("section.mu-rbox");
+  const head = railHead(def.title, h("button.ghost.mu-mini", { onclick: () => goX(def.to) }, t("See all")));
+  const onEmpty = () => { box.hidden = true; };
+  if (def.kind === "track") {                             // a short list here, all of it behind "See all"
+    const list = h("div.mu-card.mu-list");
+    let n = 0;
+    box.append(head, list);
+    const load = async () => { const r = await P(`explore/feed/tracks`); return { items: r.items.slice(0, 8), next: null }; };
+    feed({ key: "rail:tracks", load, node: (x) => trackRow(x, ++n), box: list, horizontal: true, onEmpty,
+      skeleton: () => [...skelRows().children] });
+    return box;
+  }
+  const rail = h("div.mu-rail" + (def.kind === "artist" ? ".round" : ""));
+  box.append(head, rail);
+  xfeed(def.feed, {}, { box: rail, node: def.kind === "artist" ? aTile : (a) => dTile(a), horizontal: true, onEmpty,
+    skeleton: () => skelTiles(def.kind) });
+  return box;
+}
+
+let discoverDrawn = 0;
+function drawDiscover() {
+  if (!els.discover || !root?.isConnected) return;
+  if (els.discover.childElementCount && Date.now() - discoverDrawn < RAIL_TTL) return;   // keep scroll positions
+  discoverDrawn = Date.now();
+  put(els.discover, exploreCards(), els.gsec, RAILS().map(railSection));
+  loadGenres().then(paintGenreTiles);
 }
 
 async function loadGenres() {
-  if (dsc.genres) return;
+  if (dsc.genres?.length) return;
   try { dsc.genres = (await P("discover/genres")).genres || []; } catch { dsc.genres = []; }   // no tiles; the rails still work
-  paintGenreTiles();
 }
 
 function paintGenreTiles() {
   if (!els.gsec) return;
-  els.gsec.hidden = !dsc.genres?.length || !!dsc.genre;
+  els.gsec.hidden = !dsc.genres?.length;
   if (els.gsec.hidden) return;
-  const tiles = dsc.genres.map((g) => genreTile(g.name, g.picture, null, () => pickGenre(g.id)));
+  const tiles = dsc.genres.map((g) => genreTile(g.name, g.picture, null, () => goX("genre", g.id)));
   put(els.gsec, railHead(t("Genres"), h("button.ghost.mu-mini", { onclick: () => { dsc.gAll = !dsc.gAll; paintGenreTiles(); } },
     dsc.gAll ? t("Show less") : t("See all"))),
     dsc.gAll ? h("div.mu-grid.mu-ggrid", tiles) : h("div.mu-rail.mu-grail", tiles));
 }
 
-async function pickGenre(id) {
-  dsc.genre = id; dsc.genreData = null; dsc.genreErr = "";
-  paintGenreTiles();
-  els.railsWrap.hidden = !!id;
-  els.genreBox.hidden = !id;
-  if (!id) { RAILS().forEach((r) => { paintRail(r.key); loadRail(r.key); }); return; }
-  window.scrollTo?.({ top: 0 });
-  const mine = id;
-  dsc.genreBusy = true; paintGenre();
-  try { dsc.genreData = await P(`discover/genre/${enc(id)}`); } catch (e) { dsc.genreErr = e.message; }
-  if (dsc.genre !== mine) return;
-  dsc.genreBusy = false; paintGenre();
+// -- explore views (#/music/explore/…) ------------------------------------------------------------
+
+const goBack = () => { if (history.length > 1) history.back(); else location.hash = "#/music/discover"; };
+/** Change the address without a new history entry and without re-rendering the page. */
+function setHash(hash, push = false) {
+  history[push ? "pushState" : "replaceState"](null, "", hash);
+  curHash = location.hash;
 }
 
-function paintGenre() {
-  const g = dsc.genres?.find((x) => x.id === dsc.genre);
-  const head = h("div.mu-gback", h("button.icon.ghost", { "aria-label": t("Back"), onclick: () => pickGenre("") }, icon("left")),
-    h("h3", g?.name || t("Charts")));
-  if (dsc.genreBusy) { put(els.genreBox, head, h("div.mu-grid", skelTiles("album", 6))); return; }
-  if (dsc.genreErr) { put(els.genreBox, head, inlineError(dsc.genreErr, () => pickGenre(dsc.genre))); return; }
-  const d = dsc.genreData || {};
-  const part = (key, title, body) => (d.errors?.[key] ? [railHead(title), inlineError(d.errors[key], () => pickGenre(dsc.genre))]
-    : body.length ? [railHead(title), ...body] : []);
-  const out = [
-    ...part("albums", t("Top albums"), d.albums?.length ? [h("div.mu-grid", d.albums.map((a) => dTile(a, true)))] : []),
-    ...part("artists", t("Top artists"), d.artists?.length ? [h("div.mu-rail.round", d.artists.map(aTile))] : []),
-    ...part("tracks", t("Top songs"), d.tracks?.length ? [h("div.mu-card.mu-list", d.tracks.slice(0, 15).map((x, i) => trackRow(x, i + 1)))] : []),
-  ];
-  put(els.genreBox, head, out.length ? out : h("div.mu-note", t("No results.")));
+function subTabs(current, tabs, pick) {
+  return h("div.mu-row-tools", tabs.map(([k, l]) => chip(l, null, current === k, () => pick(k))));
 }
 
-function ensureDiscover() {
-  loadGenres();
-  if (dsc.genre) return;
-  RAILS().forEach((r) => { paintRail(r.key); loadRail(r.key); });
+function sectionNode(s) {
+  const title = s.why === "missing" ? t("Missing from {name}", { name: s.seed })
+    : s.why === "listen" ? t("Because you listen to {name}", { name: s.seed }) : t("Because you have {name}", { name: s.seed });
+  const rail = h("div.mu-rail");
+  const f = chunked(s.albums, (a) => dTile(a, true, s.why === "missing"), rail, 40);
+  return h("section.mu-rbox", railHead(title), f[0]);
 }
 
-// -- search ----------------------------------------------------------------------------------------
+function drawExplore() {
+  if (!els.sub || !sub) return;
+  const [name, a = "", b = ""] = sub;
+  const head = (title) => backRow(title, goBack);
+  if (name === "top_it") put(els.sub, head(t("Top in Italy")), grid("top_it"));
+  else if (name === "albums") put(els.sub, head(t("Albums of the moment")), grid("albums"));
+  else if (name === "artists") put(els.sub, head(t("Artists of the moment")), grid("artists", {}, aTile, "artist"));
+  else if (name === "tracks") put(els.sub, head(t("Songs of the moment")), trackList("tracks"));
+  else if (name === "similar") put(els.sub, head(t("Similar artists")), grid("similar", {}, aTile, "artist"));
+  else if (name === "foryou" || name === "missing") {
+    const box = h("div");
+    const f = xfeed(name, {}, { box, node: sectionNode, skeleton: () => skelTiles("album", 2),
+      empty: () => h("div.mu-note", name === "foryou" ? t("Nothing to suggest yet: add music to your library or listen to some.")
+        : t("No missing albums found.")) });
+    put(els.sub, head(name === "foryou" ? t("For you") : t("Missing albums")), box, f.foot);
+  } else if (name === "new") {
+    const which = a === "mine" ? "mine" : "new";
+    put(els.sub, head(t("New releases")),
+      subTabs(which, [["new", t("Charts")], ["mine", t("Your artists")]], (k) => { sub = ["new", k]; setHash(`#/music/explore/new/${k}`); drawExplore(); }),
+      grid(which));
+  } else if (name === "genre") {
+    const g = dsc.genres?.find((x) => x.id === a);
+    if (!g && !dsc.genres) loadGenres().then(() => { if (sub?.[0] === "genre") drawExplore(); });
+    const kind = ["artists", "tracks"].includes(b) ? b : "albums";
+    put(els.sub, head(g?.name || t("Charts")),
+      subTabs(kind, [["albums", t("Albums")], ["artists", t("Artists")], ["tracks", t("Songs")]],
+        (k) => { sub = ["genre", a, k]; setHash(`#/music/explore/genre/${a}/${k}`); drawExplore(); }),
+      kind === "albums" ? grid("albums", { genre: a }) : kind === "artists" ? grid("artists", { genre: a }, aTile, "artist")
+        : trackList("tracks", { genre: a }));
+  } else if (name === "years") drawYears(a || "-", b || "-");
+  else put(els.sub, head(t("Discover")), h("div.empty", t("No results.")));
+}
 
-async function discover() {
-  const q = dx.q.trim();
-  if (q.length < 2) { dx.error = t("Type at least 2 characters"); dx.searched = true; drawDiscover(); return; }
-  const mine = ++searchToken;
-  dx.busy = true; dx.error = ""; dx.searched = true; dx.fallback = false; drawDiscover();
-  try {
-    const d = await P(`discover/search?q=${enc(q)}`);
-    if (mine !== searchToken) return;
-    dx.dzArtists = d.artists || []; dx.dzAlbums = d.albums || [];
-  } catch {
-    // Deezer is unreachable: the MusicBrainz search still works
-    try {
-      if (view.dtab === "artist") dx.artists = (await P(`mb/search?kind=artist&q=${enc(q)}`)).artists || [];
-      else dx.albums = (await P(`mb/search?kind=album&q=${enc(q)}`)).albums || [];
-      dx.fallback = true; dx.dzArtists = []; dx.dzAlbums = [];
-    } catch (e2) { dx.error = e2.message; }
+async function drawYears(tag, when) {
+  if (!facets) {
+    put(els.sub, backRow(t("Genres and years"), goBack), h("div.empty", h("span.spin")));
+    try { facets = await P("explore/facets"); } catch (e) { put(els.sub, backRow(t("Genres and years"), goBack), inlineError(e.message, () => drawYears(tag, when))); return; }
+    if (sub?.[0] !== "years") return;
   }
-  if (mine !== searchToken) return;
-  dx.busy = false; drawDiscover();
+  const open = (g, w) => { sub = ["years", g, w]; setHash(`#/music/explore/years/${enc(g)}/${w}`); drawExplore(); };
+  const year = Number.parseInt(when, 10) || 0;
+  const isDecade = when.endsWith("s");
+  const decade = year ? Math.floor(year / 10) * 10 : 0;
+  const cap = (s) => s.replace(/(^|[\s-])\p{L}/gu, (c) => c.toUpperCase());
+  const GROUPS = { "Rock": t("Rock"), "Metal": t("Metal"), "Pop": t("Pop"), "Jazz and blues": t("Jazz and blues"),
+    "Soul and hip hop": t("Soul and hip hop"), "Electronic": t("Electronic"), "Folk and country": t("Folk and country"),
+    "Classical and film": t("Classical and film") };
+  const select = h("select.mu-select", { "aria-label": t("Genre"), onchange: (e) => open(e.target.value, when) },
+    h("option", { value: "-" }, t("All genres")),
+    facets.genres.map((g) => h("optgroup", { label: GROUPS[g.group] || g.group }, g.tags.map((x) => h("option", { value: x }, cap(x))))));
+  select.value = tag;
+  const chips = [chip(t("Any year"), null, !year, () => open(tag, "-")),
+    ...decades().map((d) => chip(`${d}s`, null, decade === d, () => open(tag, `${d}s`)))];
+  const years = decade ? h("div.mu-chips", chip(t("Whole decade"), null, isDecade, () => open(tag, `${decade}s`)),
+    Array.from({ length: 10 }, (_, i) => decade + i).filter((y) => y <= facets.year)
+      .map((y) => chip(String(y), null, !isDecade && year === y, () => open(tag, String(y))))) : null;
+  const params = {};
+  if (tag !== "-") params.tag = tag;
+  if (year) { params.from = isDecade ? decade : year; params.to = isDecade ? decade + 9 : year; }
+  put(els.sub, backRow(t("Genres and years"), goBack), h("div.mu-tools", select, h("div.mu-chips", chips), years),
+    h("div.mu-note.mu-hstat", t("Studio albums from MusicBrainz, the most often reissued first.")),
+    grid("years", params, xTile));
+}
+
+// -- one search box: library and catalogue together -----------------------------------------------
+
+let searchToken = 0;
+const searchSeen = new Map();
+const searchKinds = () => [["all", t("All")], ["artists", t("Artists")], ["albums", t("Albums")], ["songs", t("Songs")]];
+
+function mbArtistRow(a) {
+  return h("button.mu-row", { onclick: () => openMbArtist(a) }, h("span.mu-ico-sm", icon("users")),
+    h("span.mu-row-t", h("b", a.name), h("span.mu-meta", joinMeta(a.type, a.country, a.begin, a.disambiguation))), icon("right"));
+}
+
+const searchUrl = (q, kind, page) => `explore/search?q=${enc(q)}&kind=${kind}&page=${page}`;
+
+/** How each kind looks, in the library and online. */
+const KINDS = {
+  artists: { title: () => t("Artists"), lib: () => h("div.mu-card.mu-list"), libNode: artistRow,
+    online: () => h("div.mu-grid.three.mu-agrid"), node: aTile, mb: mbArtistRow, skel: "artist" },
+  albums: { title: () => t("Albums"), lib: () => h("div.mu-grid"), libNode: albumTile,
+    online: () => h("div.mu-grid"), node: (a) => dTile(a, true), mb: (g) => mbRow(g), skel: "album" },
+  songs: { title: () => t("Songs"), lib: () => h("div.mu-card.mu-list"), libNode: songRow,
+    online: () => h("div.mu-card.mu-list.mu-grow"), node: (x) => trackRow(x), skel: "album" },
+};
+
+async function drawSearch() {
+  const q = query.trim();
+  if (q.length < 2 || !els.results) return;
+  const mine = ++searchToken;
+  const chips = h("div.mu-row-tools", searchKinds().map(([k, l]) => chip(l, null, searchKind === k, () => {
+    searchKind = k; setHash(`#/music/search/${enc(q)}/${k}`); drawSearch(); window.scrollTo(0, 0);
+  })));
+  const kind = searchKind;
+  const key = `q:${kind}:${q.toLowerCase()}`;
+  let first = searchSeen.get(key);
+  if (!first || Date.now() - first.at > RAIL_TTL) {
+    put(els.results, chips, h("div.empty", h("span.spin")));
+    try { first = { d: await P(searchUrl(q, kind, 0)), at: Date.now() }; } catch (e) {
+      if (mine === searchToken) put(els.results, chips, inlineError(e.message, drawSearch));
+      return;
+    }
+    if (mine !== searchToken) return;
+    searchSeen.set(key, first);
+    while (searchSeen.size > 12) searchSeen.delete(searchSeen.keys().next().value);
+  }
+  const d = first.d, lib_ = d.library;
+  const out = [chips];
+  const err = (k) => (d.errors?.[k] ? inlineError(d.errors[k], () => { searchSeen.delete(key); drawSearch(); }) : null);
+  const wanted = kind === "all" ? ["artists", "albums", "songs"] : [kind];
+  const more = (k) => h("button.ghost.mu-mini", { onclick: () => { searchKind = k; setHash(`#/music/search/${enc(q)}/${k}`); drawSearch(); window.scrollTo(0, 0); } }, t("See all"));
+
+  // yours first
+  if (lib_ || d.errors?.library) {
+    out.push(h("h3.mu-band", t("In your library")), err("library"));
+    const have = lib_ ? wanted.filter((k) => lib_[k].length) : [];
+    if (lib_ && !have.length) out.push(h("div.mu-note", t("Nothing in your library for this search.")));
+    for (const k of have) {
+      const def = KINDS[k], box = def.lib();
+      if (kind === "all") {
+        const max = { artists: 4, albums: 6, songs: 5 }[k];
+        out.push(railHead(def.title(), lib_[k].length > max ? more(k) : null), box);
+        box.append(...lib_[k].slice(0, max).map(def.libNode));
+      } else {
+        const load = async (c) => {
+          const r = c == null ? lib_ : (await P(searchUrl(q, k, c))).library;
+          return { items: r?.[k] || [], next: r?.next ?? null };
+        };
+        out.push(box, feed({ key: `lib:${key}`, load, node: def.libNode, box }).foot);
+      }
+    }
+  }
+  // then everything else
+  out.push(h("h3.mu-band", t("Online")));
+  for (const k of wanted) {
+    const def = KINDS[k], got = d[k];
+    if (!got) { out.push(err(k)); continue; }
+    if (got.musicbrainz) {
+      out.push(h("div.mu-warn", icon("wifi"), h("span", t("The charts service is not reachable: showing MusicBrainz results."))),
+        railHead(def.title()), got.items.length ? h("div.mu-card.mu-list", got.items.map(def.mb)) : h("div.mu-note", t("No results.")));
+      continue;
+    }
+    if (kind === "all") {
+      if (!got.items.length) continue;
+      const max = { artists: 9, albums: 8, songs: 8 }[k], box = def.online();
+      box.append(...got.items.slice(0, max).map(def.node));
+      out.push(railHead(def.title(), got.items.length > max || got.next != null ? more(k) : null), box);
+    } else {
+      const box = def.online();
+      const load = async (c) => {
+        const r = c == null ? got : (await P(searchUrl(q, k, c)))[k];
+        if (!r) throw new Error(t("Something went wrong"));
+        return { items: r.items, next: r.next };
+      };
+      out.push(box, feed({ key, load, node: def.node, box, skeleton: () => skelTiles(def.skel, 3) }).foot);
+    }
+  }
+  if (kind === "all" && wanted.every((k) => d[k] && !d[k].items.length)) out.push(h("div.empty", t("No results.")));
+  put(els.results, ...out);
+  markPlaying();
+}
+
+const typed = debounce(() => { if (query.trim().length >= 2) showSearch(); }, 450);
+
+function showSearch() {
+  if (!root?.isConnected) return;
+  const hash = `#/music/search/${enc(query.trim())}/${searchKind}`;
+  if (location.hash !== hash) setHash(hash, !location.hash.startsWith("#/music/search/"));
+  layout();
+  drawSearch();
 }
 
 function clearSearch() {
-  searchToken++;
-  Object.assign(dx, { q: "", searched: false, busy: false, error: "", fallback: false, dzArtists: [], dzAlbums: [] });
-  if (els.dq) els.dq.value = "";
-  drawDiscover();
+  searchToken++; query = ""; searchKind = "all";
+  els.q.value = "";
+  setHash(`#/music/${view.tab}`);
+  layout();
 }
 
-function drawDiscover() {
-  if (!els.dres) return;
-  const s = dx.searched;
-  els.home.hidden = s; els.dres.hidden = !s; els.dseg.parentElement.hidden = !s;
-  els.dclear.hidden = !dx.q;
-  if (!s) { ensureDiscover(); return; }
-  const tab = (k, label) => chip(label, null, view.dtab === k, () => {
-    view.dtab = k; saveView();
-    if (dx.fallback && dx.q.trim().length >= 2) discover(); else drawDiscover();
-  });
-  put(els.dseg, tab("artist", t("Artists")), tab("album", t("Albums")));
-  const out = [];
-  if (dx.error) out.push(inlineError(dx.error, () => discover()));
-  if (dx.busy) out.push(h("div.mu-grid", skelTiles(view.dtab === "artist" ? "artist" : "album", 6)));
-  else if (dx.fallback) {
-    out.push(h("div.mu-warn", icon("wifi"), h("span", t("The charts service is not reachable: showing MusicBrainz results."))));
-    if (view.dtab === "artist" && dx.artists.length) {
-      out.push(h("div.mu-card.mu-list", dx.artists.map((a) => h("button.mu-row", { onclick: () => openMbArtist(a) },
-        h("span.mu-ico-sm", icon("users")),
-        h("span.mu-row-t", h("b", a.name), h("span.mu-meta", joinMeta(a.type, a.country, a.begin, a.disambiguation))), icon("right")))));
-    } else if (view.dtab === "album" && dx.albums.length) out.push(h("div.mu-card.mu-list", dx.albums.map((g) => mbRow(g))));
-    else if (!dx.error) out.push(h("div.empty", t("No results.")));
-  } else if (!dx.error) {
-    const list = view.dtab === "artist" ? dx.dzArtists : dx.dzAlbums;
-    if (!list.length) out.push(h("div.empty", t("No results.")));
-    else if (view.dtab === "artist") out.push(h("div.mu-grid.three.mu-agrid", list.map(aTile)));
-    else out.push(h("div.mu-grid", list.map((a) => dTile(a, true))));
-  }
-  put(els.dres, ...out);
+/** What is on screen: an explore view, the search results, or the tabs. */
+function layout() {
+  const searching = !sub && query.trim().length >= 2;
+  const tabs = !sub && !searching;
+  els.sub.hidden = !sub;
+  els.find.hidden = !!sub;
+  els.results.hidden = !searching;
+  els.seg.hidden = !tabs;
+  els.qclear.hidden = !els.q.value;
+  for (const k of ["library", "discover", "downloads"]) els[k].hidden = !tabs || view.tab !== k;
+  if (tabs && view.tab === "discover") drawDiscover();
 }
 
 // -- album + artist sheets (Deezer data) --------------------------------------------------------------
@@ -1079,7 +1263,7 @@ async function playOwned(id) {
 
 function openDzAlbum(ref) {
   stopPreview();
-  const s = sheet("", [h("div.mu-skel-sheet", h("div.mu-cov.big"), h("div.mu-sk-l"), h("div.mu-sk-s"))], { onClose: stopPreview });
+  const s = msheet("", [h("div.mu-skel-sheet", h("div.mu-cov.big"), h("div.mu-sk-l"), h("div.mu-sk-s"))], { onClose: stopPreview });
   s.el.parentElement.classList.add("mu-sheet");
   const load = async () => {
     put(s.el, h("div.mu-empty-s", h("span.spin")));
@@ -1130,7 +1314,7 @@ function paintDzAlbum(s, a) {
 
 async function openDzArtist(id, name) {
   stopPreview();
-  const s = sheet(name || "", [h("div.mu-empty-s", h("span.spin"))], { onClose: stopPreview });
+  const s = msheet(name || "", [h("div.mu-empty-s", h("span.spin"))], { onClose: stopPreview });
   s.el.parentElement.classList.add("mu-sheet");
   const load = async () => {
     put(s.el, h("div.mu-empty-s", h("span.spin")));
@@ -1157,7 +1341,7 @@ function paintDzArtist(s, a) {
     const list = kinds[tab];
     put(tabs, chip(t("Albums"), kinds.album.length, tab === "album", () => { tab = "album"; paintAlbums(); }),
       chip(t("Singles and EPs"), kinds.small.length, tab === "small", () => { tab = "small"; paintAlbums(); }));
-    put(grid, list.length ? h("div.mu-grid.three", list.map((x) => dTile({ ...x, artist: a.name }, true, true)))
+    put(grid, list.length ? chunked(list, (x) => dTile({ ...x, artist: a.name }, true, true), h("div.mu-grid.three"), 30)
       : (err("albums") || h("div.mu-note", t("No results."))));
   };
   paintTop(); paintAlbums();
@@ -1194,7 +1378,7 @@ function openFind(ctx) {
   const list = h("div");
   const head = h("div.mu-meta");
   const toggle = h("div.mu-row-tools");
-  const s = sheet(t("Search trackers"), [head, toggle, list]);
+  const s = msheet(t("Search trackers"), [head, toggle, list]);
   s.el.parentElement.classList.add("mu-sheet");
   let runSeq = 0;
   const run = async () => {
@@ -1245,7 +1429,7 @@ function confirmDownload(r, ctx, disco, parent) {
   };
   [artist, album, year].forEach((i) => i.addEventListener("input", paint));
   paint();
-  const s = sheet(t("Download"), [
+  const s = msheet(t("Download"), [
     h("div.mu-dtitle.small", r.title),
     h("div.mu-meta", joinMeta(r.size ? fmt.bytes(r.size) : "", r.seeders != null ? t("{n} seeders", { n: r.seeders }) : "")),
     h("label.mu-field", h("span", t("Artist")), artist),
@@ -1295,7 +1479,7 @@ async function openRemove(d) {
   const done = async (fn) => { await fn(); s.close(); await loadDownloads(); };
   const nothing = !info.payload && !info.albums.length;
   const where = (x) => h("div.mu-delbox", h("code", x.path), h("span.mu-meta", sizeText(x.size) || t("Empty")));
-  const s = sheet(t("Remove download"), [
+  const s = msheet(t("Remove download"), [
     h("div.mu-res-title", d.title),
     info.payload ? h("div.stack", h("div.mu-note", t("Files still in the downloads folder:")), where(info.payload)) : null,
     info.albums.length ? h("div.stack", h("div.mu-note", t("Albums in your library:")), ...info.albums.map(where)) : null,
@@ -1347,7 +1531,7 @@ function openOutputs(onDone) {
       outputs.list.length ? null : h("div.mu-note" + (outputs.error ? ".err" : ""),
         outputs.error || (outputs.loaded ? t("No AirPlay devices found yet.") : t("Looking for devices…"))));
   };
-  const s = sheet(t("Play on"), [list,
+  const s = msheet(t("Play on"), [list,
     h("button.wide", { onclick: (e) => act(async () => { await loadOutputs(true); paint(); }, e.currentTarget) }, icon("refresh"), t("Find devices"))],
   { onClose: () => { if (!decided) onDone?.(false); } });
   s.el.parentElement.classList.add("mu-sheet");
@@ -1369,7 +1553,7 @@ function outputSetup(o, repaint) {
   };
   go.onclick = (e) => act(pair, e.currentTarget);
   const pw = h("input", { type: "password", placeholder: t("Password"), autocomplete: "off" });
-  const s = sheet(o.name, [
+  const s = msheet(o.name, [
     h("div.mu-note", t("Some speakers need pairing (a PIN shown by the device) or a password before they accept music.")),
     msg, input, go,
     h("label.mu-field", h("span", t("Device password")), pw),
@@ -1391,7 +1575,7 @@ async function openSettings() {
   const form = renderForm(schema, p.values || {});
   const status = h("div.mu-note");
   const btn = (ico, label, fn) => h("button.mu-wide", { onclick: (e) => act(() => fn(e), e.currentTarget) }, icon(ico), label);
-  const s = sheet(t("Music settings"), [
+  const s = msheet(t("Music settings"), [
     form.el, status,
     h("div.mu-btns",
       btn("wifi", t("Test Navidrome"), async () => {
@@ -1406,7 +1590,7 @@ async function openSettings() {
       for (const f of schema) if (f.type === "password" && !values[f.key]) delete values[f.key];   // empty = keep
       const r = await api("settings/plugins/music", { method: "PUT", body: { values } });
       if (r.error) { toast(r.error, true); return; }
-      toast(t("Saved")); s.close(); lib.loaded = false; await loadLibrary();
+      toast(t("Saved")); s.close(); await refreshLibrary();
     }, e.currentTarget) }, t("Save")),
   ], { wide: true });
   s.el.parentElement.classList.add("mu-ssheet");
@@ -1418,7 +1602,6 @@ let tabSig = "";
 function drawTabs() {
   if (!els.seg) return;
   const n = activeDl().length;
-  for (const k of ["library", "discover", "downloads"]) els[k].hidden = view.tab !== k;
   if (tabSig === `${view.tab}|${n}`) return;                      // polling must not rebuild the tab bar
   tabSig = `${view.tab}|${n}`;
   const tab = (k, label, badge) => h("button" + (view.tab === k ? ".active" : ""), { onclick: () => setTab(k) }, label,
@@ -1426,36 +1609,55 @@ function drawTabs() {
   put(els.seg, tab("library", t("Library")), tab("discover", t("Discover")), tab("downloads", t("Downloads"), n));
 }
 
-function setTab(k) { view.tab = k; saveView(); drawTabs(); if (k === "discover") drawDiscover(); }
+function setTab(k) { view.tab = k; saveView(); setHash(`#/music/${k}`); tabSig = ""; drawTabs(); layout(); }
+
+/** #/music/output/<id> (a speaker tile on Home): play there from now on. */
+async function useOutput(want) {
+  const find = () => outputs.list.find((o) => o.id === want) || outputs.list.find((o) => o.address === want || o.name.toLowerCase() === want.toLowerCase());
+  let o = want === PHONE ? { id: PHONE, name: t("This phone") } : find();
+  if (!o) { await loadOutputs(true); o = find(); }
+  setHash(`#/music/${view.tab}`);
+  if (!o) { toast(t("That speaker was not found"), true); openOutputs(); return; }
+  if (view.output !== o.id) {
+    if (isPhone()) { phoneFlush(); audio.pause(); audio.removeAttribute("src"); pl.queue = []; pl.index = -1; pl.state = "idle"; }
+    view.output = o.id; saveView(); pl.remote = null; pollRemote(); drawBar(); emit();
+  }
+  toast(t("Music will play on {name}", { name: o.name }));
+}
+
+// where you were on each address, to come back to with Back
+const scrolled = new Map();
+let curHash = "", popped = false;
+window.addEventListener("popstate", () => { popped = true; });
 
 export default {
-  async render(el) {
+  async render(el, args = []) {
     ensureCss(`/static/pages/music.css?v=${window.CASA_V}`);
+    const [where = "", ...rest] = args;
+    // Back, or the same page drawn again (the hub reconnected): stay where you were
+    const back = popped || curHash === location.hash; popped = false;
+    sub = null; query = ""; searchKind = "all";
+    if (["library", "discover", "downloads"].includes(where)) { view.tab = where; saveView(); }
+    else if (where === "explore") { sub = rest.length ? rest : ["foryou"]; view.tab = "discover"; }
+    else if (where === "search") { query = rest[0] || ""; searchKind = searchKinds().some(([k]) => k === rest[1]) ? rest[1] : "all"; }
+    curHash = location.hash;
     root = h("div.mu");
-    els.q = h("input", { type: "search", placeholder: t("Search your music…"), autocomplete: "off", enterkeyhint: "search",
-      "aria-label": t("Search"), value: query, oninput: (e) => { query = e.target.value; doSearch(); } });
+    els.q = h("input", { type: "search", placeholder: t("Artists, albums, songs…"), autocomplete: "off", enterkeyhint: "search",
+      "aria-label": t("Search"), value: query, oninput: (e) => {
+        query = e.target.value;
+        els.qclear.hidden = !query;
+        if (!query.trim()) clearSearch(); else typed();
+      } });
+    els.qclear = h("button.mu-clear", { type: "button", "aria-label": t("Clear"), onclick: () => { clearSearch(); els.q.focus(); } }, icon("x"));
+    els.find = h("form.mu-find", { onsubmit: (e) => { e.preventDefault(); els.q.blur(); if (query.trim().length >= 2) showSearch(); } },
+      h("div.mu-search", icon("search"), els.q, els.qclear));
     els.chips = h("div.mu-chips");
     els.body = h("div");
-    els.library = h("div", h("div.mu-tools", h("div.mu-search", icon("search"), els.q), h("div.mu-chipwrap", els.chips)), els.body);
-
-    els.dq = h("input", { type: "search", placeholder: t("Artist or album…"), autocomplete: "off", enterkeyhint: "search",
-      "aria-label": t("Search"), value: dx.q, oninput: (e) => {
-        dx.q = e.target.value;
-        els.dclear.hidden = !dx.q;
-        if (!dx.q.trim() && dx.searched) clearSearch();          // emptied: back to the charts
-      } });
-    els.dclear = h("button.mu-clear", { type: "button", hidden: !dx.q, "aria-label": t("Clear"), onclick: () => { clearSearch(); els.dq.focus(); } }, icon("x"));
-    els.dseg = h("div.mu-chips");
-    els.dres = h("div");
+    els.library = h("div", h("div.mu-tools", h("div.mu-chipwrap", els.chips)), els.body);
     els.gsec = h("section.mu-rbox", { hidden: true });
-    els.genreBox = h("div", { hidden: true });
-    els.railsWrap = h("div");
-    for (const r of RAILS()) { els.rails[r.key] = h("section.mu-rbox"); els.railsWrap.append(els.rails[r.key]); }
-    els.home = h("div", els.gsec, els.genreBox, els.railsWrap);
-    els.discover = h("div",
-      h("form.mu-find", { onsubmit: (e) => { e.preventDefault(); els.dq.blur(); discover(); } },
-        h("div.mu-search", icon("search"), els.dq, els.dclear), h("button.primary", { type: "submit" }, t("Search"))),
-      h("div.mu-chipwrap", els.dseg), els.dres, els.home);
+    els.discover = h("div");
+    els.results = h("div");
+    els.sub = h("div");
     els.dl = h("div");
     els.downloads = h("div", els.dl);
     els.seg = h("div.seg.mu-seg");
@@ -1464,20 +1666,30 @@ export default {
       h("div.mu-head", h("h1", t("Music")), h("div.spacer"),
         h("button.icon.ghost", { "aria-label": t("Choose where to play"), onclick: () => openOutputs() }, icon("speaker")),
         h("button.icon.ghost", { "aria-label": t("Music settings"), onclick: openSettings }, icon("settings"))),
-      els.seg, els.library, els.discover, els.downloads, bar);
+      els.find, els.seg, els.sub, els.results, els.library, els.discover, els.downloads, bar);
     put(el, root);
-    drawTabs(); drawLibrary(); drawDownloads(); drawBar();
-    els.dclear.hidden = !dx.q;
-    if (view.tab === "discover") drawDiscover();
+    tabSig = ""; discoverDrawn = 0;
+    drawTabs(); layout(); drawLibrary(); drawDownloads(); drawBar();
+    if (sub) drawExplore();
+    else if (query.trim().length >= 2) drawSearch();
 
     const onChange = () => { if (barSig() !== lastBarSig) drawBar(); else tickBar(); };
     pl.listeners.add(onChange);
     // this render's own timers: a superseded render's cleanup runs while a newer one is on screen
     const myRoot = root, timers = [setInterval(tickBar, 500), setInterval(pollRemote, 2500), setInterval(() => loadDownloads(), 4000)];
-    await Promise.all([loadLibrary(), loadDownloads(), loadOutputs()]);
-    pollRemote();
+    // not awaited: the page is usable while these arrive, and leaving it early must not lose the clean-up
+    Promise.all([loadLibrary(), loadDownloads(), loadOutputs()]).then(async () => {
+      if (root !== myRoot) return;
+      if (where === "output" && rest[0]) await useOutput(rest[0]);
+      pollRemote();
+    });
+    // back to a list you had scrolled: same place (the cached items are already in the page)
+    const y = back ? scrolled.get(curHash) : 0;
+    requestAnimationFrame(() => window.scrollTo(0, y || 0));
     return () => {
       timers.forEach(clearInterval); pl.listeners.delete(onChange);
+      scrolled.set(curHash, window.scrollY);
+      if (location.hash !== curHash) [...openSheets].forEach((x) => x.close());
       if (root !== myRoot) return; // a newer Music render owns the page state now
       stopPreview(); root = null; bar = null;
     };

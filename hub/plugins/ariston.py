@@ -22,6 +22,7 @@ thermostats, exactly like the original standalone bridge.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 
 import aiohttp
@@ -83,6 +84,7 @@ class AristonPlugin(Plugin):
         self.device = None
         self.lock = asyncio.Lock()
         self._last_write = 0.0
+        self._failures = 0  # polls failed in a row
         self.poll_interval = max(60, int(config.get("poll_interval", 120)))
         self.layout: dict = hub.store.get("ariston.layout") or {}
         self.heat = Heating(hub.store, _num(config.get("gas_price"), 1.10),
@@ -207,6 +209,8 @@ class AristonPlugin(Plugin):
 
     # -- polling ----------------------------------------------------------------
 
+    FAILS_BEFORE_UNAVAILABLE = 3   # the cloud answers 500 now and then, mostly at night
+
     async def refresh(self):
         if self.device is None:
             await self._connect()  # raises -> logged by hub.every, retried next time
@@ -216,10 +220,20 @@ class AristonPlugin(Plugin):
             try:
                 await self.device.async_update_state()
             except Exception as err:
-                for eid in self._entity_ids():
-                    self.hub.update(eid, available=False)
-                self.heat.error, self.heat.error_ts = str(err), time.time()
-                raise
+                self._failures += 1
+                msg = str(err) or type(err).__name__
+                self.heat.error, self.heat.error_ts = msg, time.time()
+                if self._failures >= self.FAILS_BEFORE_UNAVAILABLE:
+                    for eid in self._entity_ids():
+                        self.hub.update(eid, available=False)
+                # one line when it starts and one when it counts as offline, not one per poll
+                level = (logging.WARNING if self._failures in (1, self.FAILS_BEFORE_UNAVAILABLE)
+                         else logging.DEBUG)
+                self.log.log(level, "poll failed (%d in a row): %s", self._failures, msg)
+                return
+        if self._failures:
+            self.log.info("poll ok again after %d failures", self._failures)
+            self._failures = 0
         self.heat.error = None
         self._push_state()
         self._observe()
@@ -465,6 +479,9 @@ class AristonPlugin(Plugin):
     async def set_zone_level(self, zone: int, level: str, value):
         from ariston.const import ThermostatProperties
 
+        if self.device is None:
+            raise ConnectionError(_("Ariston is offline"))
+
         value = float(value)
         zl = next((z for z in self.layout.get("zones", []) if z["zone"] == zone), None)
         if zl and not zl["min"] <= value <= zl["max"]:
@@ -490,6 +507,8 @@ class AristonPlugin(Plugin):
         dev = self.device
         if dev is None:
             raise ConnectionError(_("Ariston is offline"))
+        if mode not in MODE_TO_HK:
+            raise ValueError(f"unknown mode {mode}")   # else it would switch to manual
         plant_opts = dev.plant_mode_options or []
         zone_opts = dev.get_zone_mode_options(zone) or []
 
@@ -517,12 +536,21 @@ class AristonPlugin(Plugin):
         self.hub.update(f"ariston.zone{zone}", mode=mode)
 
     async def set_dhw_temp(self, value):
-        await self._write(self.device.async_set_water_heater_temperature, float(value))
-        self.hub.update("ariston.dhw", target_temperature=float(value))
+        if self.device is None:
+            raise ConnectionError(_("Ariston is offline"))
+        value = float(value)
+        dhw = self.layout.get("dhw") or {}
+        lo, hi = dhw.get("min", 35), dhw.get("max", 65)
+        if not lo <= value <= hi:
+            raise ValueError(_("Temperature must be between {min} and {max} °C", min=lo, max=hi))
+        await self._write(self.device.async_set_water_heater_temperature, value)
+        self.hub.update("ariston.dhw", target_temperature=value)
 
     async def set_dhw_mode(self, mode: str):
-        if not self.layout.get("dhw", {}).get("velis"):
+        if not (self.layout.get("dhw") or {}).get("velis"):
             return  # combi boilers: hot water can't be switched off on its own
+        if self.device is None:
+            raise ConnectionError(_("Ariston is offline"))
         await self._write(self.device.async_set_power, mode != "off")
         self.hub.update("ariston.dhw", mode=mode)
 

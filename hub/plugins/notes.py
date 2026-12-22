@@ -90,7 +90,8 @@ class NotesPlugin(Plugin):
     schema: list = []
 
     async def start(self):
-        self.hub.store.db.executescript(SCHEMA)
+        with self.hub.store.lock:   # executescript commits: not inside a thread's transaction
+            self.hub.store.db.executescript(SCHEMA)
 
     @property
     def store(self):
@@ -142,9 +143,10 @@ class NotesPlugin(Plugin):
         note = self._get(cur.lastrowid)
         self._changed()
         first = text[:80] if text else (items[0]["text"][:80] if items else "")
-        await self.hub.notify.send(
+        # in the background: web push / ntfy can take many seconds and "Save" waited for them
+        self.hub.spawn(self.hub.notify.send(
             _("Note from {who}", who=author) if author else _("New note"),
-            body=first, url="#/notes", tag="note")
+            body=first, url="#/notes", tag="note"), "note notification")
         return _json(note)
 
     async def r_patch(self, request):

@@ -11,6 +11,7 @@ Forms are generated from schemas: ``CORE`` below for the hub itself and
 from __future__ import annotations
 
 import copy
+import math
 import os
 import tomllib
 from pathlib import Path
@@ -60,7 +61,7 @@ CORE: dict[str, dict] = {
     "web": {
         "title": "Web app", "table": "web", "restart": True,
         "fields": [
-            {"key": "port", "label": "Port", "type": "number", "default": 8080},
+            {"key": "port", "label": "Port", "type": "number", "default": 8080, "min": 1, "max": 65535},
             {"key": "password", "label": "Password", "type": "password",
              "help": "Leave empty to open the app without a password (fine on a home network)."},
         ],
@@ -71,7 +72,7 @@ CORE: dict[str, dict] = {
             {"key": "enabled", "label": "HomeKit bridge", "type": "bool", "default": True},
             {"key": "name", "label": "Bridge name", "type": "text", "default": "Casa"},
             {"key": "port", "label": "Port", "type": "number", "default": 51826,
-             "advanced": True},
+             "min": 1, "max": 65535, "advanced": True},
         ],
     },
 }
@@ -168,13 +169,18 @@ def values_for(schema: list, cfg: dict) -> dict:
 
 
 def apply_values(schema: list, cfg: dict, values: dict) -> None:
+    if not isinstance(values, dict):
+        raise ValueError("values must be an object")
+    new = []  # all checked before any is applied: a bad field must not leave the form half saved
     for f in schema:
         if f["key"] not in values:
             continue
         v = values[f["key"]]
         if f.get("type") == "password" and v == SECRET:
             continue  # unchanged
-        set_path(cfg, f["key"], coerce(f, v))
+        new.append((f["key"], coerce(f, v)))
+    for key, v in new:
+        set_path(cfg, key, v)
 
 
 def coerce(field: dict, v: Any) -> Any:
@@ -190,6 +196,8 @@ def coerce(field: dict, v: Any) -> Any:
         return None
     if t == "number":
         n = float(v)
+        if not math.isfinite(n):
+            raise ValueError(f"{field.get('label', field.get('key'))}: {v!r} is not a number")
         for bound, cmp in (("min", max), ("max", min)):
             if field.get(bound) is not None:
                 n = cmp(n, field[bound])

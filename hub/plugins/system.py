@@ -159,15 +159,19 @@ class SystemPlugin(Plugin):
 
     async def poll(self) -> None:
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self.sample)
+        # hub.update belongs to the event loop (event queues, HomeKit): a thread only measures
+        found: list = []
+        await loop.run_in_executor(None, self.sample, lambda *a, **k: found.append((a, k)))
+        for args, state in found:
+            self.hub.update(*args, **state)
         if time.time() - self.last_latency >= LATENCY_EVERY:
             self.last_latency = time.time()
             await self.check_internet()
 
     # -- sampling (blocking, runs in a thread) ---------------------------------------
 
-    def sample(self) -> None:
-        ps, hub = self.psutil, self.hub
+    def sample(self, update=None) -> None:
+        ps, update = self.psutil, update or self.hub.update
         st: dict = {"usage": round(ps.cpu_percent(None), 1)}
         t = cpu_temperature(ps)
         if t is not None:
@@ -178,20 +182,20 @@ class SystemPlugin(Plugin):
             pass
         st["cores"] = ps.cpu_count() or 0
         st["uptime"] = int(time.time() - ps.boot_time())
-        hub.update("system.cpu", True, **st)
+        update("system.cpu", True, **st)
 
         vm = ps.virtual_memory()
-        hub.update("system.memory", True, used=round(vm.percent, 1),
+        update("system.memory", True, used=round(vm.percent, 1),
                    free=round(vm.available / 1e6), total=round(vm.total / 1e6))
         try:
             du = ps.disk_usage(self.data_dir)
-            hub.update("system.disk", True, free=round(du.free / 1e9, 1),
+            update("system.disk", True, free=round(du.free / 1e9, 1),
                        used=round(du.percent, 1), total=round(du.total / 1e9, 1))
         except OSError:
             pass
-        self.sample_network()
+        self.sample_network(update)
 
-    def sample_network(self) -> None:
+    def sample_network(self, update) -> None:
         ps = self.psutil
         now = time.time()
         if not self.config.get("interface") and now - self.iface_checked > 60:
@@ -203,7 +207,7 @@ class SystemPlugin(Plugin):
             return
         counters = ps.net_io_counters(pernic=True).get(self.iface)
         if counters is None:
-            self.hub.update("system.network", False)
+            update("system.network", False)
             return
         st: dict = {"interface": self.iface}
         if self.prev_net:
@@ -219,7 +223,7 @@ class SystemPlugin(Plugin):
         wifi = self.wifi_signal(self.iface)
         if wifi:
             st["signal"], st["quality"] = wifi
-        self.hub.update("system.network", True, **st)
+        update("system.network", True, **st)
 
     @staticmethod
     def wifi_signal(iface: str) -> tuple[float, int] | None:

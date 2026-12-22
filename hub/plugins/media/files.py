@@ -7,6 +7,7 @@ symlinks (a link pointing out of the roots is refused, a root itself is never to
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import mimetypes
 import os
@@ -21,6 +22,22 @@ from ...i18n import _
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".wmv", ".mpg", ".mpeg", ".webm"}
 SUB_EXT = {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt"}
 DL_SUB_EXT = {".srt", ".ass", ".ssa", ".vtt"}  # single-file subtitles worth sending to a phone
+
+
+# a network share that is dropping, as opposed to a file that isn't there
+NET_ERRNOS = {getattr(errno, n) for n in ("EIO", "EHOSTDOWN", "EHOSTUNREACH", "ENOTCONN", "ESTALE",
+                                          "ETIMEDOUT", "ENETDOWN", "ENETUNREACH", "ECONNABORTED",
+                                          "ECONNRESET", "ENODEV") if hasattr(errno, n)}
+_SAMPLE_RE = re.compile(r"(?<![a-z])sample(?![a-z])", re.I)
+
+
+def is_sample(rel: str, size: int) -> bool:
+    """A release's preview clip: in a Sample/ folder, or a small file with the word in its name
+    (not every title containing those letters: "Free Samples", "The Sampler")."""
+    parts = rel.split("/")
+    if any(p.lower() in ("sample", "samples") for p in parts[:-1]):
+        return True
+    return size < 300_000_000 and bool(_SAMPLE_RE.search(parts[-1]))
 
 
 def hid(path: str) -> str:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import time
 
 from aiohttp import web
@@ -60,12 +61,14 @@ class AppleTVPlugin(Plugin):
         self.eid = "appletv.main"
         self.atv = None
         self.conf = None
+        self._listeners: tuple = ()   # pyatv only holds weak references to them
         self.artwork: dict[str, tuple[bytes, str]] = {}
         self._artwork_id = None
         self._pairing = None
         self._pair_queue: list[str] = []
         self._connecting = asyncio.Lock()
         self._reconnecting = asyncio.Lock()
+        self._unreachable = False
         # remote key presses: answered at once, sent in order by one worker, so a
         # stalled connection never freezes the remote in the app
         self._presses: asyncio.Queue = asyncio.Queue(maxsize=8)
@@ -121,6 +124,8 @@ class AppleTVPlugin(Plugin):
         from pyatv.const import Protocol
 
         async with self._connecting:
+            if self.atv is not None:   # connected by whoever held the lock (watchdog / a key press)
+                return
             confs = await self._scan()
             if not confs:
                 self.hub.update(self.eid, available=False)
@@ -134,11 +139,15 @@ class AppleTVPlugin(Plugin):
             self.log.info("connected to %s (%s)", conf.name, conf.address)
             self.hub.entities[self.eid].attrs["model"] = str(conf.device_info.model)
 
-            self.atv.listener = _DeviceListener(self, self.atv)
-            self.atv.push_updater.listener = _PushListener(self)
+            device = _DeviceListener(self, self.atv)
+            push = _PushListener(self, self.atv)
+            power = _PowerListener(self, self.atv)
+            self._listeners = (device, push, power)
+            self.atv.listener = device
+            self.atv.push_updater.listener = push
             self.atv.push_updater.start()
             try:
-                self.atv.power.listener = _PowerListener(self)
+                self.atv.power.listener = power
             except Exception:
                 pass
             await self._update_from(await self.atv.metadata.playing())
@@ -147,7 +156,15 @@ class AppleTVPlugin(Plugin):
         """Connect if needed; a connection that stopped answering (the Apple TV
         dropped it while sleeping, Wi-Fi hiccup) is replaced before it's used."""
         if self.atv is None:
-            await self._ensure_connected()
+            try:
+                await self._ensure_connected()
+                self._unreachable = False
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:   # unplugged / asleep: say it once, not every 30 s
+                level = logging.DEBUG if self._unreachable else logging.WARNING
+                self.log.log(level, "Apple TV not reachable: %s", str(err) or type(err).__name__)
+                self._unreachable = True
             return
         try:
             await asyncio.wait_for(self.atv.metadata.playing(), 5)
@@ -202,6 +219,7 @@ class AppleTVPlugin(Plugin):
     async def _disconnect(self):
         if self.atv is not None:
             atv, self.atv = self.atv, None
+            self._listeners = ()
             try:
                 atv.push_updater.stop()
                 tasks = atv.close()
@@ -215,6 +233,7 @@ class AppleTVPlugin(Plugin):
             return  # a late callback of an old connection must not drop the new one
         self.log.info("connection to Apple TV lost; will reconnect")
         old, self.atv = self.atv, None
+        self._listeners = ()
         self.hub.update(self.eid, available=False)
         if old is not None:  # release its sockets and push-updater task
             try:
@@ -398,10 +417,13 @@ class AppleTVPlugin(Plugin):
 
 
 class _PushListener:
-    def __init__(self, plugin: AppleTVPlugin):
+    def __init__(self, plugin: AppleTVPlugin, atv=None):
         self.p = plugin
+        self.atv = atv
 
     def playstatus_update(self, updater, playstatus):
+        if self.atv is not None and self.atv is not self.p.atv:
+            return   # a replaced connection's last words
         self.p.hub.spawn(self.p._update_from(playstatus), "appletv update")
 
     def playstatus_error(self, updater, exception):
@@ -421,12 +443,15 @@ class _DeviceListener:
 
 
 class _PowerListener:
-    def __init__(self, plugin: AppleTVPlugin):
+    def __init__(self, plugin: AppleTVPlugin, atv=None):
         self.p = plugin
+        self.atv = atv
 
     def powerstate_update(self, old_state, new_state):
         from pyatv.const import PowerState
 
+        if self.atv is not None and self.atv is not self.p.atv:
+            return
         on = new_state == PowerState.On
         self.p.hub.update(self.p.eid, on=on, **({} if on else {"state": "off"}))
 

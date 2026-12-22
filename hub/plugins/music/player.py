@@ -267,6 +267,14 @@ class Player:
         if self._vol_task is None or self._vol_task.done():
             self._vol_task = self.spawn(self._apply_volume(), "music volume")
 
+    def volume_reported(self, value: int | None) -> None:
+        """The speaker says its volume is now this (changed on the speaker itself): nothing to send."""
+        if value is None or (self._vol_task is not None and not self._vol_task.done()):
+            return            # our own change is still on its way
+        if value != self.volume:
+            self.volume = self._applied_volume = value
+            self._changed()
+
     async def _apply_volume(self) -> None:
         while self.volume is not None and self.volume != self._applied_volume:
             v = self.volume

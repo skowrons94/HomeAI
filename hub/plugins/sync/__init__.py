@@ -90,6 +90,7 @@ class SyncPlugin(Plugin):
         self.last_error: str | None = None
         self.debounce = 5.0
         self._kick_task = None
+        self._unshared: set[str] = set()  # watchlist entries that failed: tried after the others
 
     # -- config ---------------------------------------------------------------------------------
 
@@ -224,7 +225,9 @@ class SyncPlugin(Plugin):
         now = {f"{r['type']}|{r['id']}" for r in rows}
         last = set(self.hub.store.get("sync.watchlist") or [])
         done, budget = set(last), WATCHLIST_PER_CYCLE
-        for k, on in [*((k, True) for k in sorted(now - last)), *((k, False) for k in sorted(last - now))]:
+        todo = [*((k, True) for k in sorted(now - last)), *((k, False) for k in sorted(last - now))]
+        # titles that can't be shared (no IMDb id) would otherwise use up the budget every cycle
+        for k, on in sorted(todo, key=lambda x: x[0] in self._unshared):
             if budget <= 0:
                 break
             budget -= 1
@@ -232,7 +235,9 @@ class SyncPlugin(Plugin):
             try:
                 await self.add_event("watchlist", type_, id_, on=on, kick=False)
                 done.add(k) if on else done.discard(k)
+                self._unshared.discard(k)
             except Exception as err:
+                self._unshared.add(k)
                 log.debug("watchlist item %s not shared: %s", k, err)
         self.hub.store.set("sync.watchlist", sorted(done))
 

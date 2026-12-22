@@ -203,6 +203,8 @@ async def run_argv(argv: list[str], timeout: float, log_tail: bool = False) -> t
         raise UnpackError(_("unpacking took too long"))
     except asyncio.CancelledError:   # plugin reload or Cancel: don't leave a second extractor running
         proc.kill()
+        with contextlib.suppress(BaseException):   # gone (and reaped) before its files are removed
+            await asyncio.wait_for(asyncio.shield(proc.wait()), 10)
         raise
     finally:
         tail = ""
@@ -529,6 +531,7 @@ class Finder:
         self.p = plugin
         self.live: dict[str, dict] = {}       # hash → progress numbers from the last poll
         self._busy: set[str] = set()
+        self._scanning: set[str] = set()     # unpacked, the library rescan not finished yet
         self._tasks: dict[str, asyncio.Task] = {}    # hash → the running _finish (so Cancel can stop it)
 
     # -- storage
@@ -632,6 +635,8 @@ class Finder:
     def listing(self) -> list[dict]:
         out = []
         for e in self.entries():
+            if e["hash"] in self._scanning:      # "done" only once the game is in the library the page reloads
+                e = {**e, "state": "extracting", "error": None}
             lv = self.live.get(e["hash"]) or {}
             done = e["state"] in ("done", "needs_extraction")
             out.append({"hash": e["hash"], "title": e["title"], "platform": e["platform"], "added": e.get("added"),
@@ -783,15 +788,18 @@ class Finder:
                 state, msg = "error", _("Could not unpack: {err}", err=str(err))
             except OSError as err:
                 state, msg = "error", str(err)
+            self._scanning.add(h)
             self._update(h, state=state, error=msg or None, owned=[str(x) for x in owned] or e.get("owned") or [])
             try:
                 await self.p.rescan()
             except Exception:
                 log.exception("rescan after download")
+            self._scanning.discard(h)
             if state == "done":
                 try:
                     self.p.auto_queue(h)
                 except Exception:
                     log.exception("auto-install after download")
         finally:
+            self._scanning.discard(h)
             self._busy.discard(h)

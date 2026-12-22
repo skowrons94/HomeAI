@@ -102,6 +102,27 @@ def test_turn_on_patches():
     hub.store.close()
 
 
+
+def test_removed_while_disconnected_and_sibling_parts():
+    """Devices removed while the websocket was down go at the next refresh; events of another part of a
+    device (..._3, e.g. a light sensor) don't touch or remove the entity we show."""
+    hub = _hub()
+    p = DirigeraPlugin(hub, {"host": "x"})
+    for dev in (LIGHT, OUTLET):
+        p._upsert(copy.deepcopy(dev))
+    sibling = LIGHT["id"][:-1] + "3"
+    p.handle_event({"type": "deviceStateChanged", "data": {"id": sibling, "isReachable": False}})
+    p.handle_event({"type": "deviceRemoved", "data": {"id": sibling}})
+    assert hub.entities[eid_for(LIGHT["id"])].available
+
+    async def devices(method, path, **kw):
+        return [copy.deepcopy(OUTLET)]
+    p._request = devices
+    asyncio.run(p.refresh())
+    assert eid_for(LIGHT["id"]) not in hub.entities and eid_for(OUTLET["id"]) in hub.entities
+    assert [d["id"] for d in hub.store.get("dirigera.devices")] == [OUTLET["id"]]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

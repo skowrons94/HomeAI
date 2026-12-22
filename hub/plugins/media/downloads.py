@@ -21,8 +21,8 @@ import shutil
 import time
 from pathlib import Path
 
-from .files import (SUB_EXT, VIDEO_EXT, check_deletable, delete_paths, delete_video_with_subs, inside,
-                    root_problem, tree_size)
+from .files import (NET_ERRNOS, SUB_EXT, VIDEO_EXT, check_deletable, delete_paths, delete_video_with_subs,
+                    inside, is_sample, root_problem, tree_size)
 from .ranking import absolute_episode, parse
 from .transmission import TransmissionError
 from ...i18n import _
@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS media_downloads (
     target TEXT, error TEXT, data TEXT);
 """
 ACTIVE = ("queued", "downloading", "paused", "completed", "seeding")
+SEASON_FOLDER = re.compile(r"(?:season|stagione|serie|^s)[ ._]*0*(\d{1,2})$", re.I)
 
 
 class LibraryUnavailable(RuntimeError):
@@ -76,7 +77,8 @@ def _is_within(path: str, root: str) -> bool:
 
 
 LANG3 = {"ita": "it", "eng": "en", "spa": "es", "fre": "fr", "fra": "fr", "ger": "de", "deu": "de",
-         "por": "pt", "rus": "ru", "pol": "pl", "dut": "nl", "nld": "nl", "jpn": "ja", "kor": "ko"}
+         "por": "pt", "rus": "ru", "pol": "pl", "dut": "nl", "nld": "nl", "jpn": "ja", "kor": "ko",
+         "italian": "it", "italiano": "it", "english": "en"}
 SUB_TAGS = {"forced", "hi", "sdh", "cc"}
 
 
@@ -88,6 +90,23 @@ def _sub_suffix(name: str) -> str:
         if part in SUB_TAGS or (len(part) == 2 and part.isalpha()):
             keep.append(part)
     return "".join("." + p for p in keep)
+
+
+def _complete(t: dict, i: int, f: dict) -> bool:
+    """False for a file Transmission was told not to download and therefore doesn't have whole."""
+    wanted = t.get("wanted")
+    if not wanted or i >= len(wanted) or wanted[i]:
+        return True
+    return f.get("bytesCompleted", 0) >= f["length"]
+
+
+def _belongs(sub_path: str, video_stem: str) -> bool:
+    """"Ep.srt", "Ep.it.srt", "Ep_eng.srt" or "Subs/Ep/2_Italian.srt" - not a longer episode number."""
+    p = Path(sub_path)
+    if p.parent.name == video_stem:
+        return True
+    rest = p.name[len(video_stem):]
+    return p.name.startswith(video_stem) and bool(rest) and rest[0] in "._- [("
 
 
 def _unique_dests(plan: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -118,6 +137,8 @@ class Downloads:
         self.ok: bool | None = None
         self.error: str | None = None
         self._importing: set[str] = set()
+        self._transfer_lock = asyncio.Lock()  # one copy at a time: two would share a .part name
+        self._failures = 0  # consecutive polls without an answer from Transmission
         self._lib_warned = False
         self._lib_retry_at = 0.0  # no import attempts before this while the library is unreachable
 
@@ -132,6 +153,17 @@ class Downloads:
         for r in rows:
             r["data"] = json.loads(r["data"] or "{}")
         return rows
+
+    def row(self, hash_: str) -> dict | None:
+        rows = self.store.query("SELECT * FROM media_downloads WHERE hash=?", (hash_,))
+        for r in rows:
+            r["data"] = json.loads(r["data"] or "{}")
+        return rows[0] if rows else None
+
+    def imported_for(self, key: str) -> list[dict]:
+        """Finished downloads of an item whose files are still where the import left them."""
+        return [r for r in self.rows() if r["key"] == key and r["state"] in ("imported", "seeding")
+                and self._library_targets(r)]
 
     def active_for(self, key: str) -> list[dict]:
         return [r for r in self.rows(True) if r["key"] == key]
@@ -159,19 +191,42 @@ class Downloads:
                 res = await self.tr.add(download_dir=self.download_dir or None,
                                         torrent=await r.read())
         else:
-            res = await self.tr.add(link, self.download_dir or None)
+            try:
+                res = await self.tr.add(link, self.download_dir or None)
+            except TransmissionError:
+                # a slow Transmission may have taken it anyway: without a row it would never be imported
+                h = (release.get("hash") or "").lower()
+                if not h or not await self.tr.torrents([h]):
+                    raise
+                res = {"hash": h}
         h = res["hash"] or release["hash"]
         key = f"{item['type']}:{item['id']}"
+        data = {"poster": item.get("poster"), "id": item["id"],
+                "titles": item.get("titles"), "language": release.get("language"),
+                "audio": release.get("audio"), "imdb_id": item.get("imdb_id")}
+        file_idx = release.get("file_idx")
+        old = self.row(h)
+        if old and old["state"] in ("queued", "downloading", "paused", "completed"):
+            # a second episode of the same pack: add it to the first, don't replace it
+            if h in self._importing:
+                raise ValueError(_("already importing"))
+            had = old["data"].get("idxs") or ([old["file_idx"]] if old["file_idx"] is not None else None)
+            if had is None or file_idx is None:  # one of the two is the whole pack
+                if had is not None or file_idx is not None:
+                    data["all_files"] = True
+                file_idx = episode = None
+            elif set(had) != {file_idx}:
+                data["idxs"] = sorted({*had, file_idx})
+                file_idx, episode = data["idxs"][0], None
+                season = season if season == old["season"] else None
+        self.store.delete(f"media.import.{h}")
         self.store.execute(
             "INSERT OR REPLACE INTO media_downloads (hash, name, key, type, title, year, season, "
             "episode, file_idx, quality, size, added, state, data) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (h, release["name"], key, item["type"], item["title"], item.get("year"),
-             season, episode, release.get("file_idx"), release.get("quality"),
-             release.get("size"), time.time(), "queued",
-             json.dumps({"poster": item.get("poster"), "id": item["id"],
-                         "titles": item.get("titles"), "language": release.get("language"),
-                         "audio": release.get("audio"), "imdb_id": item.get("imdb_id")})))
+             season, episode, file_idx, release.get("quality"),
+             release.get("size"), time.time(), "queued", json.dumps(data)))
         log.info("download added: %s (%s)", release["name"], h)
         self._publish()
         return {"hash": h, "name": release["name"]}
@@ -188,111 +243,146 @@ class Downloads:
             ts = {t["hash"]: t for t in await self.tr.torrents(list(rows), files=True)} if rows else {}
             if not rows:
                 await self.tr.session()
-            self.ok, self.error = True, None
         except TransmissionError as err:
-            self.ok, self.error = False, str(err)
+            self._failures += 1
+            if self._failures == 1:
+                log.warning("transmission poll: %s", err)
+            # one slow answer (a Pi busy copying) is not "downloads aren't working"
+            if self.ok is None or self._failures >= 3:
+                self.ok, self.error = False, str(err)
             return
+        if self._failures:
+            log.info("transmission answers again after %d failed poll(s)", self._failures)
+        self._failures = 0
+        self.ok, self.error = True, None
         changed = False
         for h, row in rows.items():
-            t = ts.get(h)
-            if t is None:
-                saved = self.store.get(f"media.import.{h}") if row["state"] == "completed" else None
-                if saved and h not in self._importing and time.time() >= self._lib_retry_at:  # moved out of Transmission, import pending
-                    self._importing.add(h)
-                    self.hub.spawn(self._import(h, saved), f"import {row['name']}")
-                elif row["state"] == "seeding":  # removed from Transmission by hand: the copy is in the library
-                    self._update(h, state="imported")
-                    changed = True
-                elif row["state"] in ("queued", "downloading"):
-                    self._update(h, state="removed", error="removed from Transmission")
-                    changed = True
-                continue
-            # an episode out of a season pack: fetch only that file
-            if row["file_idx"] is not None and t.get("files") and not row["data"].get("files_set"):
-                await self.tr.only_file(h, row["file_idx"], len(t["files"]))
-                row["data"]["files_set"] = True
-                self._update(h, data=json.dumps(row["data"]))
-            done = t["percentDone"] >= 1 and t["leftUntilDone"] == 0 and t["metadataPercentComplete"] >= 1
-            fields = {"progress": round(t["percentDone"], 4), "rate": t["rateDownload"],
-                      "eta": t["eta"], "size": t["sizeWhenDone"] or row["size"],
-                      }
-            if row["state"] in ("queued", "downloading", "paused"):  # keep an import's own error
-                fields["error"] = t["errorString"] or None
-            if row["state"] in ("queued", "downloading"):
-                fields["state"] = "completed" if done else (
-                    "downloading" if t["status"] != 0 else "paused")
-            if any(row.get(k) != v for k, v in fields.items()):
-                self._update(h, **fields)
-                changed = True
-            # "completed" too: an import that waited for the library, or one a restart interrupted
-            if done and row["state"] in ("queued", "downloading", "paused", "completed") \
-                    and h not in self._importing and time.time() >= self._lib_retry_at:
-                self._importing.add(h)
-                self.hub.spawn(self._import(h, t), f"import {row['name']}")
-            if row["state"] == "seeding" and (t["uploadRatio"] >= self.seed_ratio or t["isFinished"]):
-                await self._remove_torrent(h, delete_data=True)
-                self._update(h, state="imported")
-                changed = True
+            try:
+                changed = await self._poll_one(h, row, ts.get(h)) or changed
+            except TransmissionError as err:  # tried again at the next poll
+                log.warning("transmission: %s: %s", row["name"], err)
         if changed:
             self._publish()
+
+    async def _poll_one(self, h: str, row: dict, t: dict | None) -> bool:
+        changed = False
+        if t is None:
+            saved = self.store.get(f"media.import.{h}") if row["state"] == "completed" else None
+            if h in self._importing:
+                pass
+            elif saved:  # moved out of Transmission, import pending
+                if time.time() >= self._lib_retry_at:
+                    self._importing.add(h)
+                    self.hub.spawn(self._import(h, saved), f"import {row['name']}")
+            elif row["state"] == "seeding":  # removed from Transmission by hand: the copy is in the library
+                self._update(h, state="imported")
+                changed = True
+            elif row["state"] in ("queued", "downloading", "paused", "completed"):
+                self._update(h, state="removed", error="removed from Transmission")
+                changed = True
+            return changed
+        # episodes out of a season pack: fetch only those files
+        wanted = row["data"].get("idxs") or row["file_idx"]
+        if (wanted is not None or row["data"].get("all_files")) and t.get("files") \
+                and not row["data"].get("files_set"):
+            await self.tr.only_file(h, wanted, len(t["files"]))
+            row["data"]["files_set"] = True
+            self._update(h, data=json.dumps(row["data"]))
+            return True  # this answer predates the selection: judge "done" next time
+        done = t["percentDone"] >= 1 and t["leftUntilDone"] == 0 and t["metadataPercentComplete"] >= 1
+        fields = {"progress": round(t["percentDone"], 4), "rate": t["rateDownload"],
+                  "eta": t["eta"], "size": t["sizeWhenDone"] or row["size"],
+                  }
+        if row["state"] in ("queued", "downloading", "paused"):  # keep an import's own error
+            fields["error"] = t["errorString"] or None
+            fields["state"] = "completed" if done else (
+                "downloading" if t["status"] != 0 else "paused")
+        if any(row.get(k) != v for k, v in fields.items()):
+            self._update(h, **fields)
+            changed = True
+        # "completed" too: an import that waited for the library, or one a restart interrupted
+        if done and row["state"] in ("queued", "downloading", "paused", "completed") \
+                and h not in self._importing and time.time() >= self._lib_retry_at:
+            self._importing.add(h)
+            self.hub.spawn(self._import(h, t), f"import {row['name']}")
+        if row["state"] == "seeding" and (t["uploadRatio"] >= self.seed_ratio or t["isFinished"]):
+            if await self._remove_torrent(h, delete_data=not row["data"].get("left")) is not False:
+                self._update(h, state="imported")
+                changed = True
+        return changed
 
     # -- import -------------------------------------------------------------------------
 
     async def _import(self, h: str, t: dict) -> None:
-        row = next((r for r in self.rows() if r["hash"] == h), None)
+        row = self.row(h)
         try:
-            targets = await self._do_import(row, t)
-            state = "seeding" if self.post_process == "copy" and self.seed_ratio > 0 else "imported"
-            row["data"]["targets"] = targets
-            self._update(h, state=state, target=targets[0] if targets else None, error=None,
-                         progress=1, data=json.dumps(row["data"]))
-            if self.post_process == "copy" and state == "imported":
-                await self._remove_torrent(h, delete_data=True)
-            await self.plugin.library.scan()
-            what = row["title"] + (f" S{row['season']:02d}" + (f"E{row['episode']:02d}"
-                                                                if row["episode"] else "")
-                                   if row["season"] is not None else "")
-            await self.hub.notify.send(
-                _("Ready to watch: {what}", what=what),
-                _("It's in your library: open Infuse to watch it."),
-                url=f"#/media/{row['type']}/{row['data'].get('id')}",
-                image=row["data"].get("poster") or "", tag="tv")
-            self.plugin.watcher.on_imported(row)
+            if row is None:
+                return
             try:
-                subs = getattr(self.plugin, "subtitles", None)
-                if subs:
-                    subs.on_imported(row, targets)
-            except Exception:
-                log.exception("subtitle hook failed")
+                targets = await self._do_import(row, t)
+            except LibraryUnavailable as err:
+                # nothing is lost; poll() tries again while the row stays "completed"
+                log.warning("import of %s waits: %s", row["name"], err)
+                self._lib_retry_at = time.time() + 120
+                self._update(h, state="completed", error=_("waiting for the library: {err}", err=err))
+                if not self._lib_warned:
+                    self._lib_warned = True
+                    await self.hub.notify.send(_("Library not reachable"),
+                                               _("{err}. The download will be imported when it's back.", err=err),
+                                               tag="warning")
+                return
+            except TransmissionError as err:  # it wouldn't let go of the files: don't move them yet
+                log.warning("import of %s waits: %s", row["name"], err)
+                self._lib_retry_at = time.time() + 60
+                self._update(h, state="completed", error=str(err))
+                return
+            except Exception as err:
+                log.exception("import of %s failed", row["name"])
+                self._update(h, state="failed", error=_("import: {err}", err=err))
+                await self.hub.notify.send(_("Import failed: {what}", what=row["title"]), str(err), tag="warning")
+                return
+            state = "seeding" if self.post_process == "copy" and self.seed_ratio > 0 else "imported"
+            if self.post_process == "copy" and state == "imported":
+                if await self._remove_torrent(h, delete_data=not row["data"].get("left")) is False:
+                    state = "seeding"  # poll() removes it later
+            row["data"]["targets"] = targets
+            left = row["data"].get("left")
+            self._update(h, state=state, target=targets[0] if targets else None,
+                         error=_("{n} video file(s) not imported: still in the download folder", n=left)
+                         if left else None, progress=1, data=json.dumps(row["data"]))
             self.store.delete(f"media.import.{h}")
             self._lib_warned = False
-        except LibraryUnavailable as err:
-            # the torrent is untouched; poll() tries again while the row stays "completed"
-            log.warning("import of %s waits: %s", row["name"] if row else h, err)
-            self._lib_retry_at = time.time() + 120
-            self._update(h, state="completed", error=_("waiting for the library: {err}", err=err))
-            if not self._lib_warned:
-                self._lib_warned = True
-                await self.hub.notify.send(_("Library not reachable"),
-                                           _("{err}. The download will be imported when it's back.", err=err),
-                                           tag="warning")
-        except Exception as err:
-            log.exception("import of %s failed", row["name"] if row else h)
-            self._update(h, state="failed", error=_("import: {err}", err=err))
-            await self.hub.notify.send(_("Import failed: {what}", what=row["title"] if row else h), str(err),
-                                       tag="warning")
+            try:  # the files are in the library: nothing from here on makes the import "failed"
+                await self._after_import(row, targets)
+            except Exception:
+                log.exception("after importing %s", row["name"])
         finally:
             self._importing.discard(h)
             self._publish()
 
+    async def _after_import(self, row: dict, targets: list[str]) -> None:
+        await self.plugin.library.scan()
+        what = row["title"] + (f" S{row['season']:02d}" + (f"E{row['episode']:02d}"
+                                                            if row["episode"] else "")
+                               if row["season"] is not None else "")
+        await self.hub.notify.send(
+            _("Ready to watch: {what}", what=what),
+            _("It's in your library: open Infuse to watch it."),
+            url=f"#/media/{row['type']}/{row['data'].get('id')}",
+            image=row["data"].get("poster") or "", tag="tv")
+        self.plugin.watcher.on_imported(row)
+        subs = getattr(self.plugin, "subtitles", None)
+        if subs:
+            subs.on_imported(row, targets)
+
     async def _do_import(self, row: dict, t: dict) -> list[str]:
         base = t["downloadDir"]
-        wanted = [(i, f) for i, f in enumerate(t.get("files") or [])
-                  if (row["file_idx"] is None or i == row["file_idx"])]
-        videos = [(i, f) for i, f in wanted if Path(f["name"]).suffix.lower() in VIDEO_EXT
-                  and "sample" not in f["name"].lower() and f["length"] > 20_000_000]
-        subs = [f for _i, f in enumerate(t.get("files") or [])
-                if Path(f["name"]).suffix.lower() in SUB_EXT]
+        files = t.get("files") or []
+        idxs = row["data"].get("idxs") or (None if row["file_idx"] is None else [row["file_idx"]])
+        videos = [(i, f) for i, f in enumerate(files)
+                  if (idxs is None or i in idxs) and _complete(t, i, f)
+                  and Path(f["name"]).suffix.lower() in VIDEO_EXT
+                  and not is_sample(f["name"], f["length"]) and f["length"] > 20_000_000]
         if not videos:
             raise RuntimeError(_("no video file in the torrent"))
         if self.post_process == "none":
@@ -302,7 +392,54 @@ class Downloads:
         if problem:
             raise LibraryUnavailable(problem)
 
-        plan: list[tuple[str, str]] = []  # (source, destination)
+        # an interrupted move keeps its plan: the retry must aim at the same names, or the files
+        # already moved would look lost
+        plan = [tuple(p) for p in t.get("plan") or []]
+        if not plan or not all(inside(d, [root]) for _s, d in plan):
+            plan = await self._plan(row, t, videos)
+
+        move = self.post_process == "move"
+        if move:
+            # keep what we need for "retry import": the torrent is gone after this
+            self.store.set(f"media.import.{row['hash']}",
+                           {"downloadDir": base, "files": files, "wanted": t.get("wanted"), "plan": plan})
+            # Transmission must let go of the files before we move them
+            if await self._remove_torrent(row["hash"], delete_data=False) is False:
+                raise TransmissionError(_("Transmission is unreachable"))
+        try:
+            async with self._transfer_lock:
+                await asyncio.to_thread(self._transfer, plan, move)
+        except OSError as err:  # the share dropping mid-copy is a wait, not a failure
+            problem = await asyncio.to_thread(
+                lambda: root_problem(root, self.store) or root_problem(base, None, write=False))
+            if problem or err.errno in NET_ERRNOS:
+                raise LibraryUnavailable(problem or str(err)) from err
+            raise
+        # videos of the torrent that found no place in the library (the second film of a
+        # collection, CD2, an episode whose number can't be told) must survive the cleanup
+        planned = {s for s, _d in plan}
+        left = [f for i, f in enumerate(files)
+                if Path(f["name"]).suffix.lower() in VIDEO_EXT and f["length"] > 20_000_000
+                and not is_sample(f["name"], f["length"]) and _complete(t, i, f)
+                and os.path.join(base, f["name"]) not in planned
+                and os.path.exists(os.path.join(base, f["name"]))]
+        row["data"]["left"] = len(left)
+        if move:
+            top = os.path.join(base, files[0].get("name", "").split("/")[0])
+            if left:
+                log.warning("kept %s: %d video file(s) were not imported", top, len(left))
+            elif "/" in files[0]["name"] and _is_within(top, self.download_dir) \
+                    and os.path.realpath(top) != os.path.realpath(self.download_dir):
+                await asyncio.to_thread(shutil.rmtree, top, True)
+        return [d for _i, d in plan if Path(d).suffix.lower() in VIDEO_EXT]
+
+    async def _plan(self, row: dict, t: dict, videos: list) -> list[tuple[str, str]]:
+        """[(source, destination)] for the videos and their subtitles."""
+        base = t["downloadDir"]
+        subs = [f for i, f in enumerate(t.get("files") or [])
+                if Path(f["name"]).suffix.lower() in SUB_EXT and _complete(t, i, f)
+                and os.path.exists(os.path.join(base, f["name"]))]
+        plan: list[tuple[str, str]] = []
         if row["type"] == "movie":
             _i, f = max(videos, key=lambda v: v[1]["length"])
             folder = safe_name(f"{row['title']} ({row['year']})" if row["year"] else row["title"])
@@ -315,20 +452,32 @@ class Downloads:
                              os.path.join(dest_dir, safe_name(stem) + _sub_suffix(s["name"])
                                           + Path(s["name"]).suffix.lower())))
         else:
-            show = self.plugin.library.find_show(row["data"].get("titles") or [row["title"]])
-            show_dir = show["path"] if show else os.path.join(self.series_dir, safe_name(row["title"]))
+            show_dir = self._show_dir(row)
             ep_titles = await self._episode_titles(row)
             absolute = None  # {absolute number: (season, episode, title)}, fetched when needed
+            seasons: dict[int, set] = {}  # season -> its episode numbers
             for _i, f in videos:
                 p = parse(Path(f["name"]).name)
                 season = p.season if p.season is not None else row["season"]
                 ep = p.episode if p.episode is not None else row["episode"]
                 n = absolute_episode(Path(f["name"]).name) if p.episode is None else None
-                if n:  # "Show - 033 - Title.mkv" in a complete-series pack
+                if n and not (len(videos) == 1 and row["episode"] is not None):
+                    # "Show - 033 - Title.mkv": numbered through the whole show, or inside a season
                     if absolute is None:
                         absolute = await self._absolute_episodes(row)
-                    if n in absolute:
-                        season, ep, title = absolute[n]
+                    folder = SEASON_FOLDER.search(Path(f["name"]).parent.name)
+                    hint = row["season"] if row["season"] is not None else (
+                        int(folder.group(1)) if folder else None)
+                    hit = absolute.get(n)
+                    if hint is not None and not (hit and hit[0] == hint):
+                        if hint not in seasons:
+                            seasons[hint] = {num for s, num, _t in absolute.values() if s == hint}
+                        if n in seasons[hint] or (not absolute and row["season"] is not None):
+                            season, ep, hit = hint, n, None
+                            ep_titles.setdefault((hint, n), next(
+                                (tt for s, num, tt in absolute.values() if (s, num) == (hint, n)), ""))
+                    if hit:
+                        season, ep, title = hit
                         ep_titles[(season, ep)] = title
                 if season is None or ep is None:
                     log.warning("can't tell the episode of %s, skipped", f["name"])
@@ -344,27 +493,24 @@ class Downloads:
                              os.path.join(dest_dir, stem + Path(f["name"]).suffix.lower())))
                 src_stem = Path(f["name"]).stem
                 for s in subs:  # subtitles named after this episode
-                    if Path(s["name"]).name.startswith(Path(src_stem).name):
+                    if _belongs(s["name"], src_stem):
                         plan.append((os.path.join(base, s["name"]),
                                      os.path.join(dest_dir, stem + _sub_suffix(s["name"])
                                                   + Path(s["name"]).suffix.lower())))
         if not plan:
             raise RuntimeError(_("nothing to import"))
-        plan = _unique_dests(plan)
+        return _unique_dests(plan)
 
-        if self.post_process == "move":
-            # keep what we need for "retry import": the torrent is gone after this
-            self.store.set(f"media.import.{row['hash']}",
-                           {"downloadDir": t["downloadDir"], "files": t.get("files") or []})
-            # Transmission must let go of the files before we move them
-            await self._remove_torrent(row["hash"], delete_data=False)
-        await asyncio.to_thread(self._transfer, plan, self.post_process == "move")
-        if self.post_process == "move":
-            top = os.path.join(base, (t.get("files") or [{}])[0].get("name", "").split("/")[0])
-            if "/" in (t["files"][0]["name"]) and _is_within(top, self.download_dir) \
-                    and os.path.realpath(top) != os.path.realpath(self.download_dir):
-                await asyncio.to_thread(shutil.rmtree, top, True)
-        return [d for _i, d in plan if Path(d).suffix.lower() in VIDEO_EXT]
+    def _show_dir(self, row: dict) -> str:
+        titles = row["data"].get("titles") or [row["title"]]
+        show = self.plugin.library.find_show(titles, row["year"])
+        if show:
+            return show["path"]
+        name = safe_name(row["title"])
+        # "Shogun" (2024) must not land in the folder of the 1980 one
+        if row["year"] and self.plugin.library.find_show(titles):
+            name = safe_name(f"{row['title']} ({row['year']})")
+        return os.path.join(self.series_dir, name)
 
     @staticmethod
     def _transfer(plan, move: bool):
@@ -416,11 +562,13 @@ class Downloads:
 
     # -- actions --------------------------------------------------------------------------
 
-    async def _remove_torrent(self, h: str, delete_data: bool):
+    async def _remove_torrent(self, h: str, delete_data: bool) -> bool:
         try:
             await self.tr.remove(h, delete_data=delete_data)
+            return True
         except TransmissionError as err:
             log.warning("remove %s: %s", h, err)
+            return False
 
     # -- what removing would delete ---------------------------------------------------------
 
@@ -453,7 +601,7 @@ class Downloads:
 
     async def info(self, h: str) -> dict:
         """What 'remove and delete the files' / 'delete from library' would delete, for the confirm sheet."""
-        row = next((r for r in self.rows() if r["hash"] == h), None)
+        row = self.row(h)
         if row is None:
             raise KeyError(_("download not found"))
         out = {"hash": h, "title": row["title"], "state": row["state"], "files": None, "library": None}
@@ -470,7 +618,7 @@ class Downloads:
 
     async def _remove_with_files(self, h: str) -> None:
         """Forget the download and delete what it left in the download folder."""
-        row = next((r for r in self.rows() if r["hash"] == h), None)
+        row = self.row(h)
         if row is None:
             raise KeyError(_("download not found"))
         top, in_tr = await self._data_path(row)
@@ -485,7 +633,7 @@ class Downloads:
 
     async def _delete_library(self, h: str) -> None:
         """Delete the imported film / episodes (and their subtitles) from the library."""
-        row = next((r for r in self.rows() if r["hash"] == h), None)
+        row = self.row(h)
         if row is None:
             raise KeyError(_("download not found"))
         roots = [self.movies_dir, self.series_dir]
@@ -501,6 +649,8 @@ class Downloads:
         await self.plugin.library.scan()
 
     async def action(self, h: str, action: str) -> None:
+        if action.startswith(("remove", "delete")) and h in self._importing:
+            raise ValueError(_("already importing"))  # deleting under a running copy loses the files
         if action == "pause":
             await self.tr.stop(h)
             self._update(h, state="paused")
@@ -508,11 +658,12 @@ class Downloads:
             await self.tr.start(h)
             self._update(h, state="downloading")
         elif action == "remove":
-            row = next((r for r in self.rows() if r["hash"] == h), None)
+            row = self.row(h)
             # unfinished downloads: Transmission deletes only its own partial data
             unfinished = row and row["state"] in ("queued", "downloading", "paused")
             await self._remove_torrent(h, delete_data=bool(unfinished))
             self.store.execute("DELETE FROM media_downloads WHERE hash=?", (h,))
+            self.store.delete(f"media.import.{h}")
         elif action == "remove_files":
             await self._remove_with_files(h)
         elif action == "delete_library":

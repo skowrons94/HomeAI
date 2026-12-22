@@ -78,30 +78,33 @@ class SyncDB:
 
     def rebuild(self, repo: Path) -> None:
         """Replace the mirror with the contents of the working copy, then replay the outbox."""
-        self.store.execute("BEGIN")
-        try:
-            for t in ("sync_events", "sync_media", "sync_recipes"):
-                self.store.execute(f"DELETE FROM {t}")
-            for f in sorted((repo / "feeds").glob("*.jsonl")):
-                for ev in read_feed(f):
-                    self._put_event(ev)
-            for f in sorted((repo / "media").glob("tt*.json")):
-                try:
-                    card = json.loads(f.read_text(encoding="utf-8"))
-                    self.store.execute("INSERT OR REPLACE INTO sync_media VALUES(?,?)", (f.stem, json.dumps(card)))
-                except (ValueError, OSError) as err:
-                    log.warning("ignoring %s: %s", f.name, err)
-            for f in sorted((repo / "recipes").glob("*.md")):
-                try:
-                    self._put_recipe(f.stem, recipes_md.parse(f.read_text(encoding="utf-8")), f.stat().st_mtime)
-                except (ValueError, OSError) as err:
-                    log.warning("ignoring %s: %s", f.name, err)
-            for o in self.outbox():
-                self.apply_local(o["op"], o["data"])
-            self.store.execute("COMMIT")
-        except Exception:
-            self.store.execute("ROLLBACK")
-            raise
+        # held for the whole transaction: a history write from a thread would otherwise hit
+        # "cannot start a transaction within a transaction", or join it and be rolled back
+        with self.store.lock:
+            self.store.execute("BEGIN")
+            try:
+                for t in ("sync_events", "sync_media", "sync_recipes"):
+                    self.store.execute(f"DELETE FROM {t}")
+                for f in sorted((repo / "feeds").glob("*.jsonl")):
+                    for ev in read_feed(f):
+                        self._put_event(ev)
+                for f in sorted((repo / "media").glob("tt*.json")):
+                    try:
+                        card = json.loads(f.read_text(encoding="utf-8"))
+                        self.store.execute("INSERT OR REPLACE INTO sync_media VALUES(?,?)", (f.stem, json.dumps(card)))
+                    except (ValueError, OSError) as err:
+                        log.warning("ignoring %s: %s", f.name, err)
+                for f in sorted((repo / "recipes").glob("*.md")):
+                    try:
+                        self._put_recipe(f.stem, recipes_md.parse(f.read_text(encoding="utf-8")), f.stat().st_mtime)
+                    except (ValueError, OSError) as err:
+                        log.warning("ignoring %s: %s", f.name, err)
+                for o in self.outbox():
+                    self.apply_local(o["op"], o["data"])
+                self.store.execute("COMMIT")
+            except Exception:
+                self.store.execute("ROLLBACK")
+                raise
 
     # -- queries --------------------------------------------------------------------------------
 

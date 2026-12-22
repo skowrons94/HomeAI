@@ -39,11 +39,10 @@ def check_url(url: str) -> str:
         raise ValueError(_("Local addresses are not allowed"))
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local:
-            raise ValueError(_("Local addresses are not allowed"))
-    except ValueError as e:
-        if "not allowed" in str(e):
-            raise
+    except ValueError:      # a name, not an address
+        return u.geturl()
+    if ip.is_private or ip.is_loopback or ip.is_link_local:
+        raise ValueError(_("Local addresses are not allowed"))
     return u.geturl()
 
 
@@ -67,9 +66,14 @@ async def fetch_text(http, url: str) -> tuple[str, str]:
                 continue
             if r.status >= 400:
                 raise ValueError(_("The site answered HTTP {status}", status=r.status))
+            for hop in (*r.history, r):
+                check_url(str(hop.url))        # a redirect must not lead into the home network
             data = await _read(r, MAX_PAGE)
-            enc = r.charset or "utf-8"
-            return data.decode(enc, errors="replace"), str(r.url)
+            try:
+                text = data.decode(r.charset or "utf-8", errors="replace")
+            except LookupError:                # a charset Python doesn't know ("utf8mb4")
+                text = data.decode("utf-8", errors="replace")
+            return text, str(r.url)
     raise ValueError(_("The site answered HTTP {status}", status=403))
 
 
@@ -320,6 +324,14 @@ def is_article(title: str) -> bool:
 _recipe_cache: dict[str, tuple[float, bool]] = {}
 
 
+def _remember(cache: dict, key, value, cap: int) -> None:
+    """Store in a cache that drops its oldest entries: the hub runs for months in 1 GB of RAM."""
+    cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > cap:
+        del cache[next(iter(cache))]
+
+
 async def is_recipe_page(http, url: str) -> bool:
     """Does the page carry a schema.org Recipe? Reads only until it finds one. Remembered for a
     week (a failed fetch for an hour)."""
@@ -348,7 +360,7 @@ async def is_recipe_page(http, url: str) -> bool:
     except Exception as err:
         log.debug("recipe check %s: %s", url, err)
         ok = False
-    _recipe_cache[url] = (time.time() + (7 * 86400 if ok else 3600), found)
+    _remember(_recipe_cache, url, (time.time() + (7 * 86400 if ok else 3600), found), 2000)
     return found
 
 
@@ -465,7 +477,7 @@ async def search(http, q: str, sources: list[str], lang: str = "it") -> dict:
     merged = [it for it in merged if not (_fold(it["title"]) in seen or seen.add(_fold(it["title"])))][:MAX_RESULTS]
     out = {"results": merged, "errors": errors}
     if out["results"] or not errors:
-        _cache[key] = (time.time(), out)
+        _remember(_cache, key, (time.time(), out), 100)
     return out
 
 

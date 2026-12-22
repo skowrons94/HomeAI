@@ -157,6 +157,11 @@ class DirigeraPlugin(Plugin):
         self.error = None
         for dev in devices:
             self._upsert(dev)
+        if devices:   # removed while the websocket was down: "deviceRemoved" never came
+            seen = {eid_for(d["id"]) for d in devices}
+            for eid in set(self.devices) - seen:
+                self.devices.pop(eid)
+                self.hub.remove_entity(eid)
         self.hub.store.set("dirigera.devices", list(self.devices.values()))
 
     async def _websocket(self):
@@ -214,8 +219,8 @@ class DirigeraPlugin(Plugin):
         if etype == "deviceStateChanged" and data.get("id"):
             eid = eid_for(data["id"])
             dev = self.devices.get(eid)
-            if dev is None:
-                return
+            if dev is None or dev["id"] != data["id"]:
+                return   # unknown, or another part (_2, _3: e.g. a light sensor) of the same device
             dev.setdefault("attributes", {}).update(data.get("attributes") or {})
             if "isReachable" in data:
                 dev["isReachable"] = data["isReachable"]
@@ -224,6 +229,8 @@ class DirigeraPlugin(Plugin):
             self._upsert(data)
         elif etype == "deviceRemoved" and data.get("id"):
             eid = eid_for(data["id"])
+            if eid in self.devices and self.devices[eid]["id"] != data["id"]:
+                return
             self.devices.pop(eid, None)
             self.hub.remove_entity(eid)
 

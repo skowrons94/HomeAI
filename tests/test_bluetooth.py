@@ -279,6 +279,30 @@ def test_legacy_sensors_config():
     hub.store.close()
 
 
+
+def test_removed_sensor_stays_removed():
+    """With automatic adding on, "Remove" was undone by the sensor's next packet."""
+    hub, p, _ = _plugin()
+    p.feed(ADDR, "GVH5075_3456", -60, H5075, {})
+    assert p._remove(ADDR)
+    p.feed(ADDR, "GVH5075_3456", -60, H5075, {})
+    assert eid_for(ADDR) not in hub.entities and ADDR not in p.known
+    assert p.nearby_list()[0]["ignored"]
+    assert p._add(ADDR) and eid_for(ADDR) in hub.entities and ADDR not in p.ignored
+    hub.store.close()
+
+
+def test_battery_first_sensor_reaches_homekit():
+    """Xiaomi sends one measure per frame: a battery frame first meant no HomeKit until a restart."""
+    hub, p, exposed = _plugin()
+    mac = "112233445566"
+    p.feed(ADDR, "MJ_HT_V1", -60, {}, {uuid16(0xFE95): bytes.fromhex("5000" "9800" "03" + mac + "0a100164")})
+    assert exposed == []
+    p.feed(ADDR, "MJ_HT_V1", -60, {}, {uuid16(0xFE95): bytes.fromhex("5000" "9800" "01" + mac + "041002e400")})
+    assert exposed == [eid_for(ADDR)]
+    hub.store.close()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -66,7 +66,9 @@ def minutes(v: Any) -> int | None:
         return None
     if isinstance(v, (int, float)):
         return int(v)
-    m = re.fullmatch(r"\s*P(?:(\d+)D)?T?(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:\d+S)?\s*", str(v), re.I)
+    # "P0Y0M0DT0H35M0.000S" (common on WordPress) must not fall through to "first number" = 0
+    m = re.fullmatch(r"\s*P(?:0+Y)?(?:0+M)?(?:(\d+)D)?T?(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?"
+                     r"(?:\d+(?:\.\d+)?S)?\s*", str(v), re.I)
     if m and any(m.groups()):
         d, h, mi = (float(x) if x else 0 for x in m.groups())
         return int(d * 1440 + h * 60 + mi)

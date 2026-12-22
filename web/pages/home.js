@@ -387,26 +387,62 @@ function longPress(el, onLong, onTap, ms = 450) {
   el.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); onTap(); } });
 }
 
-/** What's playing right now (Apple TV with a title, or a speaker that plays) - else nothing. */
+/** What's playing right now, one card each: Apple TV, HomePods, the music player, a speaker that plays.
+ *  With nothing playing, the first paused one. A HomePod playing Casa's own music is the music player's card. */
 function playingCard(ents) {
-  const e = ents.find((x) => x.kind === "media_player" && x.state.on && x.state.title && ["playing", "paused"].includes(x.state.state))
-         || ents.find((x) => x.kind === "speaker" && x.state.on && x.state.playing);
-  if (!e) return null;
+  const media = ents.filter((x) => x.kind === "media_player" && x.available && x.state.on && x.state.title && x.state.via !== "music");
+  const playing = [...media.filter((x) => x.state.state === "playing"),
+                   ...ents.filter((x) => x.kind === "speaker" && x.state.on && x.state.playing)].slice(0, 3);
+  const show = playing.length ? playing : media.filter((x) => x.state.state === "paused").slice(0, 1);
+  return show.length ? h("div.playing-list", show.map(playingOne)) : null;
+}
+
+function playingOne(e) {
   const st = e.state, playing = st.state === "playing" || st.playing;
   const pos = st.duration ? Math.min(100, (st.position || 0) / st.duration * 100) : null;
-  const can = (a) => e.kind === "media_player" || e.actions.includes(a);
   return h("div.card.playing",
-    st.artwork ? h("img.art", { src: st.artwork, alt: "" }) : h("div.art", icon(e.kind === "speaker" ? "speaker" : "appletv")),
+    st.artwork ? h("img.art", { src: st.artwork, alt: "" }) : h("div.art", icon(deviceIcon(e))),
     h("div.p-txt", h("b.ellipsis", st.title || st.source || e.name),
-      h("div.small.muted.ellipsis", [st.artist || st.app, e.name].filter(Boolean).join(" · ")),
+      h("div.small.muted.ellipsis", [st.artist || st.app, st.output || e.name].filter(Boolean).join(" · ")),
       pos !== null && h("div.progress", h("div", { style: { width: `${pos}%` } }))),
-    h("div.row", { style: { gap: "2px" } },
-      can("previous") && h("button.icon.ghost", { "aria-label": t("Previous"), onclick: () => act(() => callEntity(e.id, "previous")) }, icon("prev")),
-      can("play_pause") && h("button.icon", { "aria-label": t("Play/pause"), onclick: () => act(() => callEntity(e.id, "play_pause")) }, icon(playing ? "pause" : "play")),
-      can("next") && h("button.icon.ghost", { "aria-label": t("Next"), onclick: () => act(() => callEntity(e.id, "next")) }, icon("next"))));
+    transport(e, playing));
+}
+
+/** Previous, play/pause, next: only what the device can do right now (`state.controls`, when it says). */
+function transport(e, playing) {
+  const can = (a) => e.actions.includes(a) && (!e.state.controls || e.state.controls.includes(a));
+  return h("div.row", { style: { gap: "2px" } },
+    can("previous") && h("button.icon.ghost", { "aria-label": t("Previous"), onclick: () => act(() => callEntity(e.id, "previous")) }, icon("prev")),
+    can("play_pause") && h("button.icon", { "aria-label": t("Play/pause"), onclick: () => act(() => callEntity(e.id, "play_pause")) }, icon(playing ? "pause" : "play")),
+    can("next") && h("button.icon.ghost", { "aria-label": t("Next"), onclick: () => act(() => callEntity(e.id, "next")) }, icon("next")));
 }
 
 const DEVICE_ICON = { tv: "tv", media_player: "appletv", speaker: "speaker", switch: "plug" };
+const deviceIcon = (e) => e.attrs.icon || (e.plugin === "music" ? "music" : DEVICE_ICON[e.kind]) || "sensor";
+// some players have no power of their own (a HomePod, the music player): play/pause or "play here" instead of a switch
+const hasPower = (e) => e.kind !== "media_player" || e.actions.includes("turn_on");
+const isActive = (e) => (hasPower(e) ? !!e.state.on : e.available && e.state.state === "playing");
+const hasVolume = (e) => e.available && e.actions.includes("set_volume") && typeof e.state.volume === "number";
+const musicHash = (e) => (e.attrs.output ? `#/music/output/${encodeURIComponent(e.attrs.output)}` : "#/music");
+
+/** Right side of a player without power. */
+function playerButton(e) {
+  const st = e.state;
+  if (e.available && ["playing", "paused"].includes(st.state) && (!st.controls || st.controls.includes("play_pause")))
+    return h("button.icon", { "aria-label": t("Play/pause"), onclick: () => act(() => callEntity(e.id, "play_pause")) },
+      icon(st.state === "playing" ? "pause" : "play"));
+  return e.available && hasPlugin("music")
+    ? h("button.icon.ghost", { "aria-label": t("Play music here"), title: t("Play music here"), onclick: () => go(musicHash(e)) }, icon("music")) : null;
+}
+
+/** Why a HomePod can't be reached and where to change it. */
+function problemHelp(e) {
+  const p = e.state.problem;
+  if (e.available || !p) return null;
+  return h("div.small", p === "access" ? t("In Apple's Home app: ⋯ → Home Settings → Speakers & TV → choose Anyone On the Same Network.")
+    : p === "password" ? t("In Apple's Home app: ⋯ → Home Settings → Speakers & TV → turn off Require Password.")
+    : t("It doesn't answer: check that it is plugged in and on the same Wi-Fi. Casa keeps trying."));
+}
 
 // speaker inputs as people say them
 const SOURCE = () => ({ wifi: t("Wi-Fi"), bluetooth: t("Bluetooth"), tv: t("TV"), optical: t("Optical"), aux: t("Aux"),
@@ -415,11 +451,12 @@ const sourceName = (s) => (s ? SOURCE()[String(s).toLowerCase()] || s : "");
 
 function deviceSub(e) {
   const st = e.state;
-  if (!e.available) return t("Unavailable");
+  if (!e.available) return ["access", "password"].includes(st.problem) ? t("No access: see how to allow it") : t("Unavailable");
   if (e.kind === "speaker") return st.on ? [t("On"), sourceName(st.source), st.playing && t("playing")].filter(Boolean).join(" · ") : t("Off");
   if (e.kind === "media_player") {
     if (!st.on) return t("Off");
     if (st.title && ["playing", "paused"].includes(st.state)) return `${stateName(st.state)} · ${st.title}`;
+    if (!hasPower(e)) return stateName(st.state || "idle");
     return st.app ? t("On · {app}", { app: st.app }) : t("On");
   }
   if (e.kind === "tv") return st.on ? (st.source || t("On")) : t("Off");
@@ -429,12 +466,12 @@ function deviceSub(e) {
 /** Thin row: name + state, (volume), on/off. Tap the name for remote / all controls. */
 function deviceRow(e) {
   const st = e.state;
-  return h(`div.hrow${st.on ? ".on" : ""}${e.available ? "" : ".unavailable"}`,
+  return h(`div.hrow${isActive(e) ? ".on" : ""}${e.available ? "" : ".unavailable"}`,
     h("button.h-main", { onclick: () => deviceSheet(e) },
-      h("div.ico", icon(DEVICE_ICON[e.kind] || "sensor")),
+      h("div.ico", icon(deviceIcon(e))),
       h("div.h-txt", h("div.name.ellipsis", e.name), h("div.sub.ellipsis", deviceSub(e)))),
-    toggle(st.on, (on) => act(() => callEntity(e.id, on ? "turn_on" : "turn_off")), !e.available, e.name),
-    e.kind === "speaker" && st.on && h("div.h-vol", volume(e)));  // own line under the name
+    hasPower(e) ? toggle(st.on, (on) => act(() => callEntity(e.id, on ? "turn_on" : "turn_off")), !e.available, e.name) : playerButton(e),
+    (e.kind === "speaker" ? st.on : hasVolume(e)) && h("div.h-vol", volume(e)));  // own line under the name
 }
 
 /** Volume slider with its number (updates while dragging, sends on release). */
@@ -730,8 +767,8 @@ function speakerFull(e) {
 function mediaFull(e) {
   const st = e.state, playing = st.state === "playing";
   const pos = st.duration ? Math.min(100, (st.position || 0) / st.duration * 100) : null;
-  return h(`div.card.tile.span2${st.on ? ".active" : ""}`,
-    top(e, "appletv", !st.on ? t("Off") : st.app || stateName(st.state || "idle")),
+  return h(`div.card.tile.span2${isActive(e) ? ".active" : ""}`,
+    top(e, deviceIcon(e), !st.on ? t("Off") : st.app || stateName(st.state || "idle")),
     st.title ? h("div.media-tile",
       st.artwork ? h("img.art", { src: st.artwork, alt: "" }) : h("div.art"),
       h("div.stack", { style: { gap: "4px", minWidth: 0, flex: 1 } },
@@ -739,7 +776,15 @@ function mediaFull(e) {
         pos !== null && h("div.progress", h("div", { style: { width: `${pos}%` } })),
         pos !== null && h("div.tiny.muted", `${fmt.duration(st.position)} / ${fmt.duration(st.duration)}`)))
       : null,
-    h("div.row",
+    problemHelp(e),
+    hasVolume(e) && h("div.row", volume(e)),
+    !hasPower(e) ? e.available && h("div.row",
+      hasPlugin("music") && h("button", { onclick: () => {
+        document.querySelectorAll("body > .backdrop").forEach((b) => b.click());   // opened from its sheet: don't cover the page
+        go(musicHash(e));
+      } }, icon("music"), t("Play music here")),
+      h("div.spacer"), st.title && transport(e, playing))
+    : h("div.row",
       powerBtn(e),
       h("button.icon", { title: t("Remote"), onclick: () => remoteSheet(e) }, icon("remote")),
       e.actions.includes("launch_app") && h("button", { onclick: (ev) => act(() => callEntity(e.id, "launch_app", { app: "Infuse" }), ev.currentTarget) }, "Infuse"),
@@ -752,12 +797,12 @@ function mediaFull(e) {
 // TV, Apple TV (idle), speaker: one compact line - name, state, on/off; tap for remote or
 // every control. The Apple TV grows into the cover card only while something plays.
 function compactTile(e, extra) {
-  return h(`div.card.tile.compact.span2${e.state.on ? ".active" : ""}`,
+  return h(`div.card.tile.compact.span2${isActive(e) ? ".active" : ""}`,
     h("div.c-main",
       h("button.h-main", { onclick: () => deviceSheet(e) },
-        h("div.ico", icon(DEVICE_ICON[e.kind] || "sensor")),
+        h("div.ico", icon(deviceIcon(e))),
         h("div.h-txt", h("div.name.ellipsis", e.name), h("div.sub.ellipsis", deviceSub(e)))),
-      toggle(e.state.on, (on) => act(() => callEntity(e.id, on ? "turn_on" : "turn_off")), !e.available, e.name)),
+      hasPower(e) ? toggle(e.state.on, (on) => act(() => callEntity(e.id, on ? "turn_on" : "turn_off")), !e.available, e.name) : playerButton(e)),
     extra);
 }
 
@@ -765,7 +810,7 @@ const tvTile = (e) => compactTile(e, e.attrs.experimental && h("span.chip.warn.t
 
 function mediaTile(e) {
   const st = e.state;
-  return st.on && st.title && ["playing", "paused"].includes(st.state) ? mediaFull(e) : compactTile(e);
+  return st.on && st.title && ["playing", "paused"].includes(st.state) ? mediaFull(e) : compactTile(e, hasVolume(e) && volume(e));
 }
 
 const speakerTile = (e) => compactTile(e, e.state.on && volume(e));

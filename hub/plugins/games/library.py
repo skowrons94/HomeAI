@@ -246,7 +246,12 @@ def scan(root: str) -> tuple[list[dict], list[dict]]:
         if not sysdir.is_dir() or not SYSTEM.match(sysdir.name.lower()):
             continue
         system = sysdir.name.lower()
-        for entry in sorted(sysdir.iterdir()):
+        try:
+            entries = sorted(sysdir.iterdir())
+        except OSError as err:      # one unreadable folder must not empty the whole library
+            problems.append({"path": f"emu/{sysdir.name}", "reason": str(err)})
+            continue
+        for entry in entries:
             if entry.name.startswith("."):
                 continue
             try:

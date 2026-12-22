@@ -1414,6 +1414,7 @@ def test_deck_agent_location_validation():
                 pass
         a = A.Agent(TOKEN, home / "Games", tmp / "roms", tmp / "s", tmp / "data", home=home, media_roots=roots,
                     mount_check=lambda p: str(p) in mounts)
+        a._run = lambda job: None      # submit() only: a real run would still be writing when d is removed
         loc = a.locations()
         assert loc["agent"] == A.VERSION and loc["default"] == str(home / "Games")
         assert [x["id"] for x in loc["locations"]] == ["internal", "sd:SDCARD", "sd:USB"], loc
@@ -2107,6 +2108,81 @@ def test_oversized_game_is_a_problem_not_a_cut_list():
         finally:
             library.MAX_FILES = old
         assert games == [] and problems[0]["path"] == "Huge" and "more than 3 files" in problems[0]["reason"]
+
+
+
+def test_download_is_done_only_once_the_game_is_in_the_library():
+    """"done" was reported before the rescan ran, so the page reloaded a library without the new game."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        lib = tmp / "games"
+        (lib / "pc/Celeste").mkdir(parents=True)
+        (lib / "pc/Celeste/Celeste.exe").write_bytes(b"E")
+        hub = Hub({"homekit": {"enabled": False}}, tmp)
+        h = "a" * 40
+
+        async def go():
+            gate, seen = asyncio.Event(), []
+
+            async def rescan():
+                await gate.wait()
+
+            plugin = type("P", (), {"hub": hub, "root": str(lib), "rescan": staticmethod(rescan),
+                                    "auto_status": staticmethod(lambda e: seen.append(e["state"])),
+                                    "auto_queue": staticmethod(lambda h: None)})()
+            f = F.Finder(plugin)
+            f._save([{"hash": h, "title": "Celeste", "platform": "pc", "state": "extracting",
+                      "payload": str(lib / "pc/Celeste"), "owned": []}])
+            t = asyncio.ensure_future(f._finish(h))
+            for _i in range(200):
+                if f.entries()[0]["state"] == "done":
+                    break
+                await asyncio.sleep(0.01)
+            assert f.listing()[0]["state"] == "extracting"       # scan still running
+            gate.set()
+            await t
+            assert f.listing()[0]["state"] == "done"
+        asyncio.run(go())
+
+
+
+def test_one_unreadable_rom_folder_does_not_empty_the_library():
+    with tempfile.TemporaryDirectory() as d:
+        make_library(Path(d))
+        locked = Path(d) / "emu/psx"
+        locked.chmod(0)
+        try:
+            games, problems = library.scan(d)
+        finally:
+            locked.chmod(0o755)
+        assert "snes-super-game" in {g["id"] for g in games} and any(p["path"] == "emu/psx" for p in problems)
+
+
+def test_status_answers_while_steam_rom_manager_runs():
+    """SRM takes minutes and ran under the agent's lock: the hub saw the Deck as not answering."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        (tmp / "steam/userdata/12345/config").mkdir(parents=True)
+        A.steam_running = lambda: False
+        a = A.Agent(TOKEN, tmp / "Games", tmp / "roms", tmp / "steam", tmp / "data", "/fake/srm")
+        a._save(a.pend_file, {"shortcuts": [], "srm": True})
+        running, release = threading.Event(), threading.Event()
+        real, A.run_srm = A.run_srm, lambda cmd: running.set() or (release.wait(10) and False)
+        try:
+            t = threading.Thread(target=a.apply, args=(False,))
+            t.start()
+            assert running.wait(5)
+            got = []
+            s = threading.Thread(target=lambda: got.append(a.status()))
+            s.start()
+            s.join(8)          # generous under load, still less than SRM's 10 s
+            release.set()
+            t.join(10)
+            assert got, "status blocked behind Steam ROM Manager"
+            assert a.pending()["srm"] is True      # it failed: still to do
+        finally:
+            release.set()
+            A.run_srm = real
 
 
 if __name__ == "__main__":

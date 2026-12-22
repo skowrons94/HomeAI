@@ -13,6 +13,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import date
 
 # ---------------------------------------------------------------- parsing
 
@@ -44,8 +45,8 @@ BAD_SOURCES = {"cam", "camrip", "hdcam", "ts", "hdts", "telesync", "tc", "teleci
                "scr", "screener", "dvdscr", "bdscr", "hdtc", "workprint", "pdvd", "predvd"}
 
 SE_RE = [
-    # S03E01, S03E01E02, S03E01-E03, S03E01-03
-    re.compile(r"\bs(\d{1,2})[ ._-]?e(\d{1,3})(?:-?e(\d{1,3})|-(\d{1,3}))?\b", re.I),
+    # S03E01, S03E01E02, S03E01E02E03, S03E01-E03, S03E01-03
+    re.compile(r"\bs(\d{1,2})[ ._-]?e(\d{1,3})((?:-?e\d{1,3})+|-\d{1,3})?\b", re.I),
     # 3x01, 3x01-03
     re.compile(r"\b(\d{1,2})x(\d{2,3})(?:-(\d{2,3}))?\b", re.I),
 ]
@@ -114,19 +115,20 @@ def parse(name: str) -> Parsed:
     tset = set(toks)
 
     # --- episode / season
-    cut = len(name)
+    text = name.replace("_", " ")  # "_" is a word character to \b; same length, so positions hold
+    cut = len(text)
     for rx in SE_RE:
-        m = rx.search(name)
+        m = rx.search(text)
         if m:
             p.season, p.episode = int(m.group(1)), int(m.group(2))
-            end = next((g for g in m.groups()[2:] if g), None)
-            if end and int(end) > p.episode:
-                p.episode_end = int(end)
+            end = re.findall(r"\d+", m.group(3) or "")
+            if end and int(end[-1]) > p.episode:
+                p.episode_end = int(end[-1])
             cut = min(cut, m.start())
             break
     if p.season is None:
         for rx in SEASON_RE:
-            m = rx.search(name)
+            m = rx.search(text)
             if m:
                 p.season = int(m.group(1))
                 if m.group(2) and int(m.group(2)) > p.season:
@@ -135,20 +137,23 @@ def parse(name: str) -> Parsed:
                 break
     p.complete = bool(tset & {"complete", "completa", "completo", "integrale"})
 
-    # --- year: the last plausible year before the quality/episode part
-    for m in YEAR_RE.finditer(name):
-        if m.start() > 0 and (m.start() <= cut or p.year is None):
-            p.year = int(m.group(1))
-            cut = min(cut, m.start())
-            break
-
     # --- resolution
-    m = RES_RE.search(name)
-    if m:
-        r = m.group(1).lower()
+    res = RES_RE.search(text)
+    if res:
+        r = res.group(1).lower()
         p.resolution = {"4k": 2160, "uhd": 2160, "fullhd": 1080, "fhd": 1080,
                         "1080i": 1080}.get(r) or int(r.rstrip("p"))
+
+    # --- year: the last plausible one before the quality/episode part, so that
+    # "Blade Runner 2049 (2017)" and "Wonder Woman 1984 2020" keep their number in the title
+    years = [m for m in YEAR_RE.finditer(text) if m.start() > 0 and int(m.group(1)) <= date.today().year + 1]
+    if years:
+        limit = min(cut, res.start()) if res else cut
+        m = ([y for y in years if y.start() < limit] or years[:1])[-1]
+        p.year = int(m.group(1))
         cut = min(cut, m.start())
+    if res:
+        cut = min(cut, res.start())
 
     # --- source
     low = name.lower()
@@ -199,7 +204,7 @@ def parse(name: str) -> Parsed:
     if tset & ITALIAN_GROUPS:
         p.audio.add("it")
     p.multi = bool(tset & {"multi", "multisub", "dual"}) or "multi audio" in low
-    p.head = normalize(name[:cut])
+    p.head = normalize(re.sub(r"^(?:\s*(?:\[[^\]]*\]|www\.[\w.-]+)\s*-?)+", "", text[:cut]))
     return p
 
 
@@ -256,27 +261,45 @@ def _variants(t: str) -> set[str]:
     return {v for v in out if v}
 
 
-def title_matches(p: Parsed, want: Want) -> bool:
+# words a release may put between the title and the year without it being another film
+EDITION_WORDS = {"extended", "remastered", "restored", "unrated", "uncut", "directors", "director", "s", "cut",
+                 "edition", "edizione", "special", "anniversary", "theatrical", "final", "ultimate", "imax",
+                 "proper", "repack", "internal", "limited", "criterion", "collectors", "3d", "4k", "hybrid",
+                 "open", "matte", "versione", "estesa", "integrale", "restaurato", "rimasterizzato", "part",
+                 "parte", "one", "1", "i", "e", "and", "multi", "dual", "hdr", "uhd", "remux", "hq",
+                 "marvel", "studios", "disney", "pixar"} | ARTICLES | set(TOKEN_LANG)
+
+
+def title_matches(p: Parsed, want: Want) -> str:
+    """'exact', 'loose' (the title plus other words, same year: maybe a subtitle, maybe another
+    film) or '' (a different title)."""
     head = p.head
     if not head:
-        return False
+        return ""
     heads = {head, " ".join(w for w in head.split() if w not in ARTICLES)}
     # "Дюна / Dune" style: any slash-separated chunk may be the title
-    heads |= {normalize(c) for c in re.split(r"/|\|", p.name[: len(p.name)]) if c.strip()}
+    chunks = re.split(r"/|\|", p.name)
+    if len(chunks) > 1:
+        heads |= {parse(c).head for c in chunks if c.strip()}
     year_ok = want.year is None or p.year is None or abs(p.year - want.year) <= 1
-    for t in want.titles:
-        for v in _variants(t):
-            for hd in heads:
-                if hd == v and year_ok:
-                    return True
-                # extra words are fine only when the year confirms the match
-                if p.year and want.year and abs(p.year - want.year) <= 1 and \
-                        re.search(rf"(^| ){re.escape(v)}( |$)", hd):
-                    return True
-            # series: the year is often missing, require an exact head
-            if want.type == "series" and head in _variants(t):
-                return True
-    return False
+    variants = {v for t in want.titles for v in _variants(t)}
+    if year_ok and heads & variants:
+        return "exact"
+    # series: the year is often missing, require an exact head
+    if want.type == "series" and head in variants:
+        return "exact"
+    if not (p.year and want.year and abs(p.year - want.year) <= 1):
+        return ""
+    found = False
+    for hd in heads:
+        rest = f" {hd} "
+        for v in sorted(variants, key=len, reverse=True):
+            if f" {v} " in rest:
+                found = True
+                rest = rest.replace(f" {v} ", " ")
+        if rest != f" {hd} " and set(rest.split()) <= EDITION_WORDS:
+            return "exact"
+    return "loose" if found else ""
 
 
 def episode_matches(p: Parsed, want: Want) -> tuple[bool, str]:
@@ -322,7 +345,8 @@ def score(r: dict, want: Want, profile: Profile, trusted: bool = False) -> dict:
     gb = (r.get("size") or 0) / 1e9
     seeders = r.get("seeders") or 0
 
-    if not trusted and not title_matches(p, want):
+    match = "exact" if trusted else title_matches(p, want)
+    if not match:
         rejected = "different title"
     ok, why = episode_matches(p, want)
     if not ok:
@@ -350,6 +374,9 @@ def score(r: dict, want: Want, profile: Profile, trusted: bool = False) -> dict:
         rejected = rejected or f"too big ({gb:.1f} GB)"
 
     s = 0.0
+    if match == "loose":
+        s -= 600  # behind every release that carries the title itself, even in English
+        reasons.append("title differs")
     lang = next((l for l in profile.languages if l in audio), None)
     if lang is None:
         if not profile.show_all:
@@ -402,6 +429,7 @@ def score(r: dict, want: Want, profile: Profile, trusted: bool = False) -> dict:
         "episode_end": p.episode_end,
         "pack": p.episode is None and p.season is not None,
         "score": round(s, 1),
+        "loose_title": match == "loose",
         "rejected": rejected,
         "reasons": reasons,
     }

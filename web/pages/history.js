@@ -19,6 +19,7 @@ export default {
     let range = RANGES[args[1]] ? args[1] : "24h";
     let custom = { from: "", to: "" };
     const data = new Map();   // id -> points
+    let asked = 0;            // a slower answer to an older range must not replace a newer one
     const charts = [];
     const chartsBox = h("div.hist-charts");
     const list = h("div.hist-list");
@@ -62,6 +63,7 @@ export default {
     }
 
     async function loadAll() {
+      const my = ++asked;
       const { from, to } = span();
       const hours = Math.max(1, Math.ceil((Date.now() / 1000 - from) / 3600));
       await Promise.all(selected.map(async (id) => {
@@ -69,10 +71,10 @@ export default {
         if (!s) return;
         try {
           const pts = await api(`history/${encodeURIComponent(s.entity)}?key=${encodeURIComponent(s.key)}&hours=${hours}`);
-          data.set(id, pts.filter((p) => p[0] >= from && p[0] <= to));
-        } catch { data.set(id, []); }
+          if (my === asked) data.set(id, pts.filter((p) => p[0] >= from && p[0] <= to));
+        } catch { if (my === asked) data.set(id, []); }
       }));
-      drawCharts();
+      if (my === asked) drawCharts();
     }
 
     function drawCharts() {

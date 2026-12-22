@@ -321,7 +321,7 @@ export async function refreshAttention() {
   bus.dispatchEvent(new CustomEvent("attentionchange", { detail: items }));
 }
 
-function connectEvents() {
+function connectEvents(wasDown = false) {
   const es = new EventSource("/api/events");
   es.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
@@ -331,9 +331,12 @@ function connectEvents() {
     if (msg.type === "plugins" || msg.type === "attention") refreshAttention().catch(() => {});
     bus.dispatchEvent(new CustomEvent(msg.type, { detail: msg.data }));
   };
-  // EventSource reconnects by itself; resync once it's back
-  let wasDown = false;
-  es.onerror = () => { wasDown = true; };
+  // EventSource reconnects by itself after a dropped connection, but gives up for good when the
+  // answer is an error page (a proxy's 502 while the hub restarts): open a new one then
+  es.onerror = () => {
+    wasDown = true;
+    if (es.readyState === EventSource.CLOSED) setTimeout(() => connectEvents(true), 5000);
+  };
   // back online (e.g. the app returns from background): resync; re-draw the page only if
   // nobody is typing in it, so a reconnect never wipes a half-written search or note
   es.onopen = () => {
@@ -476,6 +479,7 @@ export const PAGES = [
   { id: "torrents", title: "Torrents", icon: "search", plugin: "torrents" },
   { id: "social", title: "Feed", icon: "users", plugin: "sync" },
   { id: "heating", title: "Heating", icon: "flame", plugin: "ariston" },
+  { id: "files", title: "Files", icon: "folder", plugin: "files" },
   { id: "history", title: "History", icon: "chart" },
   { id: "network", title: "Network", icon: "network" },
   { id: "settings", title: "Settings", icon: "settings" },
@@ -497,9 +501,28 @@ export function pinnedTabs() {
 }
 
 let navSeq = 0;   // a newer navigation supersedes a render still awaiting
+let shownHash = null;
+
+/** Put a page drawn again (reconnect, Try again) back where it was, once it is tall enough;
+ *  never against a finger that is already scrolling. */
+function restoreScroll(y, my) {
+  let touched = false;
+  const stop = () => { touched = true; };
+  addEventListener("touchstart", stop, { once: true, passive: true });
+  addEventListener("wheel", stop, { once: true, passive: true });
+  const until = Date.now() + 2000;
+  const step = () => {
+    if (touched || my !== navSeq) return;
+    if (document.documentElement.scrollHeight - innerHeight >= y || Date.now() > until) scrollTo(0, y);
+    else requestAnimationFrame(step);
+  };
+  step();
+}
 
 async function render() {
   const my = ++navSeq;
+  const keepY = location.hash === shownHash ? window.scrollY : 0;
+  shownHash = location.hash;
   const [id = "home", ...args] = location.hash.replace(/^#\/?/, "").split("/").map((x) => { try { return decodeURIComponent(x); } catch { return x; } });
   const page = PAGES.find((p) => p.id === id) || PAGES[0];
   const pinned = pinnedTabs();
@@ -524,6 +547,7 @@ async function render() {
     try { sessionStorage.removeItem("casa.reloaded"); } catch {}
     if (my !== navSeq) { if (typeof done === "function") { try { done(); } catch {} } return; }
     cleanup = done;
+    if (keepY) restoreScroll(keepY, my);
   } catch (e) {
     console.error(e);
     // a page module that doesn't fit the loaded app.js: this tab predates an update
@@ -544,7 +568,9 @@ export const reload = () => render();
 /** Same page, different args, without a full re-render when the page supports it. */
 export const go = (hash) => { location.hash = hash; };
 
-const navTab = (p, cls = "") => h(`a.tab${cls}`, { href: `#/${p.id}`, "data-id": p.id, "data-plugin": p.plugin },
+const navTab = (p, cls = "") => h(`a.tab${cls}`, { href: `#/${p.id}`, "data-id": p.id, "data-plugin": p.plugin,
+    // tapping the tab you are on goes back to the top (as in iOS): without it the tap does nothing
+    onclick: () => { if (location.hash === `#/${p.id}`) scrollTo({ top: 0, behavior: "smooth" }); } },
   icon(p.icon), h("span", t(p.title)),
   (p.id === "settings" || p.id === "more") && h("span.count-badge.hidden", { "data-attn": "", title: t("Needs attention") }),
   p.id === "more" && h("span.dot.hidden", { "data-unread": "" }));
@@ -590,7 +616,7 @@ function nowItems() {
                control: (a) => localPlayer.control(a === "play_pause" ? "toggle" : a) });
   for (const e of store.entities.values()) {
     const st = e.state || {};
-    if (e.kind !== "media_player" || !e.available || !["playing", "paused"].includes(st.state)) continue;
+    if (e.kind !== "media_player" || !e.available || !["playing", "paused"].includes(st.state) || st.via === "music") continue;
     if (!st.title && !st.app) continue;
     const pos = st.state === "playing" && st.position_at ? (st.position || 0) + (Date.now() / 1000 - st.position_at) : st.position || 0;
     out.push({ key: e.id, state: st.state, title: st.title || st.app, artwork: st.artwork,
@@ -637,7 +663,16 @@ async function boot() {
   await loadTexts();
   shell();
   if (!document.getElementById("nowbar")) document.body.append(h("div#nowbar", { hidden: true, role: "region" }));
-  try { await refreshState(); } catch (e) { if (e.message !== "login required") toast(e.message, true); return; }
+  try { await refreshState(); }
+  catch (e) {
+    // the hub is restarting or out of reach: say so and keep trying, don't leave a blank page
+    if (e.message !== "login required") {
+      document.querySelector("main").replaceChildren(errorCard(t("Can't reach the hub - check the Wi-Fi or VPN"),
+                                                               { retry: () => location.reload() }));
+      setTimeout(() => location.reload(), 10000);
+    }
+    return;
+  }
   if (store.people.length && !store.people.includes(person())) await choosePerson({ apply: false });
   await loadPrefs();
   buildNav();

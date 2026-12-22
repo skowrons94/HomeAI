@@ -1047,9 +1047,16 @@ class Agent:
                             Path(src).unlink()
                         except OSError:
                             pass
-                if p["srm"] and self.srm:
+                srm = bool(p["srm"] and self.srm)
+                # cleared before SRM runs: a ROM that finishes meanwhile sets it again
+                self._save(self.pend_file, {"shortcuts": [], "srm": bool(p["srm"] and not srm)})
+            if srm:        # minutes long: outside the lock, or /status stops answering meanwhile
+                try:
                     ran_srm = run_srm(self.srm)
-                self._save(self.pend_file, {"shortcuts": [], "srm": bool(p["srm"] and not (self.srm and ran_srm))})
+                finally:
+                    if not ran_srm:
+                        with self.lock:
+                            self._save(self.pend_file, {**self.pending(), "srm": True})
         finally:
             if was_running:
                 steam_start()

@@ -79,5 +79,7 @@
   "Series": "Serie TV",
   "Games": "Giochi",
   "Unknown category": "Categoria sconosciuta",
-  "Filters": "Filtri"
+  "Filters": "Filtri",
+  "Transmission did not answer in time ({method})": "Transmission non ha risposto in tempo ({method})",
+  "{n} video file(s) not imported: still in the download folder": "{n} file video non importati: sono ancora nella cartella dei download"
 }

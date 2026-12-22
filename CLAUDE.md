@@ -32,6 +32,8 @@ work to subagents and pick the **cheapest model that can do it**:
   `config.toml`: test instances use a temp config with `[homekit] enabled = false`, another
   `[web] port`, `[plugins.media.transmission] enabled = false`, and no
   `kef`/`hisense`/`appletv`/`ariston` plugins.
+- `Hub` started with `python -m hub` always uses `<repo>/data`: a temp config alone does not isolate it. Run test
+  hubs from a copy of `hub/` and `web/`, or build `Hub(config, temp_dir)` in a script.
 - Only **one** hub may run at a time: HomeKit identity, and the KEF speaker accepts one TCP client.
   Stop the running instance before starting another (`pgrep -f "python -m hub"`).
 - `data/homekit.*` must survive every change: losing it means re-pairing every accessory.

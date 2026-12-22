@@ -3,8 +3,8 @@
 Walks the indexed movies (and episodes) for videos without a subtitle in the wanted language
 (sidecar or embedded) and without audio in it, and runs the subtitle pipeline on them one at a time:
 a real subtitle from the providers first, else (when a DeepL / Claude key is set) a translation of an
-English one. Gentle by design: one video per step, a daily cap, no step while the OpenSubtitles quota
-is used up, while the CPU is busy or while another subtitle job runs. A machine-translated file is
+English one. Gentle by design: one video per step, a daily cap, no step while the OpenSubtitles
+downloads left today are few (they are kept for new films and for the app), while the CPU is busy or while another subtitle job runs. A machine-translated file is
 looked at again every two weeks, and replaced as soon as a real subtitle exists.
 
 State: kv ``media.subs.scan`` = {paused, day, done_today}; the per-video results are the usual
@@ -21,12 +21,14 @@ import time
 from datetime import date
 from pathlib import Path
 
+from .subs_queue import SCAN
 from .subtitles import SUB_EXTS, Video, sha
 
 log = logging.getLogger("hub.media.scan")
 
 SURVEY_EVERY = 30 * 60
 REVISIT = {"not_found": 30 * 86400, "translated": 14 * 86400, "error": 86400}
+HOPELESS = 8                  # a show with this many misses and no hit waits behind the others
 BUSY_LOAD = 2.5               # 1-minute load average above which we wait (Pi 3 B+ has 4 cores)
 CHEAP = ("skipped", "found", "busy")   # outcomes that cost no download: carry on with the next video
 STEP_LIMIT = 25
@@ -139,8 +141,12 @@ class Scanner:
             return False
         if not st:
             return True
-        if st.get("status") in ("searching",) or it["path"] in self.subs._running:
+        if it["path"] in self.subs._running:
             return False
+        if st.get("status") in ("searching", "none"):       # interrupted
+            return True
+        if st.get("blocked_until"):                         # only the daily limit was in the way
+            return now >= st["blocked_until"]
         wait = REVISIT.get(st.get("status"))
         return bool(wait and now - (st.get("checked_at") or 0) > wait)
 
@@ -182,9 +188,9 @@ class Scanner:
         if not subs.providers.configured() and not subs.translator_names():
             return "no provider"
         only_os = subs.providers.configured() == ["opensubtitles"]
-        if only_os and not subs.providers.os_quota_left() and not subs.translator_names():
-            return "OpenSubtitles quota used up"
-        if subs._running or subs._job_lock.locked() or subs._ffmpeg_lock.locked():
+        if only_os and not subs.providers.os_left(SCAN):
+            return "keeping downloads" if subs.providers.os_quota_left() else "OpenSubtitles quota used up"
+        if subs._running or subs.queue.locked():
             return "another subtitle job is running"
         try:
             if os.getloadavg()[0] > BUSY_LOAD:
@@ -196,10 +202,21 @@ class Scanner:
     def _next(self) -> dict | None:
         now = time.time()
         states = self._states()
+        misses: dict[str, int] = {}
+        for it in self.items:
+            if it["kind"] == "episode":
+                s = (self._state(it["path"], states) or {}).get("status")
+                if s == "not_found":
+                    misses[it["title"]] = misses.get(it["title"], 0) + 1
+                elif s in ("in_sync", "adapted", "unverified"):
+                    misses[it["title"]] = -10 ** 6
+        later = None
         for it in self.items:
             if self._due(it, now, states):
-                return it
-        return None
+                if it["kind"] != "episode" or misses.get(it["title"], 0) < HOPELESS:
+                    return it
+                later = later or it
+        return later
 
     def _video(self, it: dict) -> Video:
         name = Path(it["path"]).stem
@@ -236,6 +253,9 @@ class Scanner:
                     outcome = await self.subs.scan_one(self._video(it), translate=self.translate)
                 finally:
                     self.current = ""
+                if outcome in ("preempted", "blocked"):
+                    self.reason = "another subtitle job is running" if outcome == "preempted" else self._wait_reason()
+                    return
                 if outcome not in CHEAP:
                     self._save(done_today=st.get("done_today", 0) + 1)
                     self.counts = await self.recount()

@@ -128,12 +128,19 @@ class Subsonic:
         out = [map_genre(g) for g in (r.get("genres") or {}).get("genre") or [] if isinstance(g, dict)]
         return sorted((g for g in out if g["name"] and g["albums"]), key=lambda g: (-g["albums"], g["name"].lower()))
 
-    async def album_list(self, kind: str = "newest", size: int = 30, offset: int = 0, genre: str = "") -> list[dict]:
+    async def album_list(self, kind: str = "newest", size: int = 30, offset: int = 0, genre: str = "",
+                         years: tuple[int, int] | None = None) -> list[dict]:
         if kind == "byGenre":
             genre = " ".join(str(genre or "").split())[:100]
             if not genre:
                 raise ValueError(_("Invalid request"))
             r = await self.call("getAlbumList2", type=kind, size=size, offset=offset, genre=genre)
+            return [map_album(a) for a in (r.get("albumList2") or {}).get("album") or []]
+        if kind == "byYear":
+            if not years:
+                raise ValueError(_("Invalid request"))
+            r = await self.call("getAlbumList2", type=kind, size=size, offset=offset,
+                                fromYear=int(years[0]), toYear=int(years[1]))
             return [map_album(a) for a in (r.get("albumList2") or {}).get("album") or []]
         if kind not in LISTS:
             raise ValueError(_("Unknown list"))
@@ -148,8 +155,10 @@ class Subsonic:
     async def song(self, sid: str) -> dict:
         return map_song((await self.call("getSong", id=sid)).get("song") or {})
 
-    async def search(self, q: str) -> dict:
-        r = (await self.call("search3", query=q, artistCount=12, albumCount=24, songCount=30)).get("searchResult3") or {}
+    async def search(self, q: str, offset: int = 0) -> dict:
+        r = (await self.call("search3", query=q, artistCount=12, albumCount=24, songCount=30,
+                             artistOffset=offset * 12 or None, albumOffset=offset * 24 or None,
+                             songOffset=offset * 30 or None)).get("searchResult3") or {}
         return {"artists": [map_artist(a) for a in r.get("artist") or []],
                 "albums": [map_album(a) for a in r.get("album") or []],
                 "songs": [map_song(s) for s in r.get("song") or []]}

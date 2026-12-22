@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import hmac
 import json
@@ -30,6 +31,7 @@ import logging
 import secrets
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -44,6 +46,13 @@ COOKIE = "casa_session"
 
 def _json(data, status=200):
     return web.json_response(data, status=status, dumps=lambda o: json.dumps(o, default=str))
+
+
+async def _body(request) -> dict:
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("expected a JSON object")
+    return body
 
 
 # Plugin routes that carry their own credential (the Steam Deck agent has no login cookie: the
@@ -81,11 +90,13 @@ class WebServer:
         self.static_dir = static_dir
         self.runner: web.AppRunner | None = None
         self._routers: dict[int, web.UrlDispatcher] = {}  # id(plugin) -> its routes
+        self._streams: set[asyncio.Task] = set()  # open event streams, ended on stop
+        self._gz: dict[Path, tuple[str, bytes]] = {}  # compressed static files (all of web/ is small)
 
     # -- app ---------------------------------------------------------------------
 
     def build(self) -> web.Application:
-        app = web.Application(middlewares=[self._errors, self._auth])
+        app = web.Application(middlewares=[self._compress, self._errors, self._origin, self._auth])
         r = app.router
         r.add_get("/", self.index)
         r.add_post("/api/login", self.login)
@@ -129,6 +140,9 @@ class WebServer:
         log.info("web UI on http://%s:%s", self.host, self.port)
 
     async def stop(self) -> None:
+        # an event stream never ends by itself: cleanup() would wait for every open tab
+        for task in list(self._streams):
+            task.cancel()
         if self.runner:
             await self.runner.cleanup()
 
@@ -156,8 +170,8 @@ class WebServer:
             raise KeyError(i18n._("The {name} integration is off: turn it on in Settings",
                                   name=request.match_info["plugin"]))
         tail = "/" + request.match_info["tail"]
-        sub = request.clone(rel_url=URL.build(path=tail, query_string=request.query_string,
-                                               encoded=False))
+        # with_query, not query_string=: that one encodes "%26" again and "Law & Order" arrives garbled
+        sub = request.clone(rel_url=URL.build(path=tail).with_query(request.query))
         match = await self._router(plugin).resolve(sub)
         if match.http_exception is not None:
             raise match.http_exception
@@ -182,7 +196,7 @@ class WebServer:
             raise
         except KeyError as err:
             return _json({"error": str(err).strip("'\"")}, 404)
-        except (ValueError, TypeError) as err:
+        except (ValueError, TypeError, OverflowError) as err:
             return _json({"error": str(err)}, 400)
         except (aiohttp.ClientError, asyncio.TimeoutError) as err:
             # an outside service failed: say so in words, not "404, message='Not Found', url=..."
@@ -191,6 +205,27 @@ class WebServer:
         except Exception as err:
             log.exception("%s %s failed", request.method, request.path)
             return _json({"error": str(err) or type(err).__name__}, 500)
+
+    @web.middleware
+    async def _compress(self, request, handler):
+        resp = await handler(request)
+        if (isinstance(resp, web.Response) and resp.content_type in ("application/json", "text/html", "image/svg+xml")
+                and isinstance(resp.body, (bytes, bytearray)) and len(resp.body) > 1024):
+            resp.enable_compression()
+        return resp
+
+    @web.middleware
+    async def _origin(self, request, handler):
+        """Refuse changes asked by another website: a browser at home sends a plain POST to
+        http://<hub>:8080 from any page, without asking first."""
+        origin = request.headers.get("Origin")
+        # set by the browser, a page can't forge it; covers a reverse proxy that rewrites Host
+        if request.headers.get("Sec-Fetch-Site") == "same-origin":
+            origin = None
+        if (origin and request.method not in ("GET", "HEAD", "OPTIONS") and request.path.startswith("/api/")
+                and urlsplit(origin).netloc not in (request.host, request.headers.get("X-Forwarded-Host"))):
+            return _json({"error": "request from another website refused"}, 403)
+        return await handler(request)
 
     @web.middleware
     async def _auth(self, request, handler):
@@ -215,11 +250,29 @@ class WebServer:
         if not path.is_relative_to(self.static_dir.resolve()) or not path.is_file():
             raise web.HTTPNotFound()
         # small files, revalidated each load (ETag/Last-Modified -> 304)
+        if path.suffix in (".js", ".css", ".json", ".svg") and "gzip" in request.headers.get("Accept-Encoding", ""):
+            return await self._static_gz(request, path)
         return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
 
+    async def _static_gz(self, request, path: Path):
+        st = path.stat()
+        tag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-gz"'
+        headers = {"Cache-Control": "no-cache", "ETag": tag, "Vary": "Accept-Encoding"}
+        if request.headers.get("If-None-Match") == tag:
+            return web.Response(status=304, headers=headers)
+        cached = self._gz.get(path)
+        if not cached or cached[0] != tag:
+            data = await asyncio.to_thread(lambda: gzip.compress(path.read_bytes(), 6))
+            cached = self._gz[path] = (tag, data)
+        ctype = {".js": "application/javascript", ".css": "text/css", ".json": "application/json",
+                 ".svg": "image/svg+xml"}[path.suffix]
+        return web.Response(body=cached[1], content_type=ctype, headers={**headers, "Content-Encoding": "gzip"})
+
     async def login(self, request):
-        body = await request.json()
-        if not self.password or hmac.compare_digest(str(body.get("password", "")), self.password):
+        body = await _body(request)
+        # bytes: compare_digest refuses non-ASCII text, so a password like "città" never worked
+        if not self.password or hmac.compare_digest(str(body.get("password", "")).encode(),
+                                                    str(self.password).encode()):
             resp = _json({"ok": True})
             self._remember(request, resp)
             return resp
@@ -242,13 +295,13 @@ class WebServer:
         return _json({"key": self.hub.push.public_key()})
 
     async def push_subscribe(self, request):
-        body = await request.json()
+        body = await _body(request)
         self.hub.push.subscribe(body.get("subscription"), str(body.get("person", ""))[:60],
                                 request.headers.get("User-Agent", ""))
         return _json({"ok": True})
 
     async def push_unsubscribe(self, request):
-        body = await request.json()
+        body = await _body(request)
         self.hub.push.unsubscribe(str(body.get("endpoint", "")))
         return _json({"ok": True})
 
@@ -300,13 +353,16 @@ class WebServer:
         return _json(body)
 
     async def action(self, request):
-        params = await request.json() if request.can_read_body else {}
+        params = await _body(request) if request.can_read_body else {}
         result = await self.hub.call(request.match_info["id"], request.match_info["action"],
                                      **params)
         return _json({"ok": True, "result": result})
 
     async def patch_entity(self, request):
-        body = await request.json()
+        body = await _body(request)
+        for key, kind in (("name", str), ("room", str), ("hidden", bool)):
+            if body.get(key) is not None and not isinstance(body[key], kind):
+                raise ValueError(f"{key} must be {kind.__name__}")
         self.hub.set_override(request.match_info["id"], name=body.get("name"),
                               room=body.get("room"), hidden=body.get("hidden"))
         return _json({"ok": True})
@@ -323,6 +379,8 @@ class WebServer:
 
     async def history(self, request):
         hours = float(request.query.get("hours", 24))
+        if not 0 < hours <= 100_000:
+            raise ValueError("hours out of range")
         rows = self.hub.store.history(request.match_info["id"],
                                       request.query.get("key", "temperature"),
                                       time.time() - hours * 3600)
@@ -336,6 +394,8 @@ class WebServer:
         })
         await resp.prepare(request)
         q = self.hub.subscribe()
+        task = asyncio.current_task()
+        self._streams.add(task)
         try:
             while True:
                 try:
@@ -347,11 +407,12 @@ class WebServer:
         except (ConnectionResetError, asyncio.CancelledError):
             pass
         finally:
+            self._streams.discard(task)
             self.hub.unsubscribe(q)
         return resp
 
     async def notifications(self, request):
-        return _json(self.hub.store.notifications(int(request.query.get("limit", 50))))
+        return _json(self.hub.store.notifications(max(0, min(300, int(request.query.get("limit", 50))))))
 
     async def notifications_read(self, request):
         self.hub.store.mark_notifications_read()
@@ -396,15 +457,20 @@ class WebServer:
         section = request.match_info["section"]
         if section not in settings.CORE:
             raise KeyError(f"unknown section {section}")
-        body = await request.json()
+        body = await _body(request)
         self.hub.cfg.set_core(section, body.get("values") or {})
         await self.hub.apply_core(section)
         return _json({"ok": True, "restart": settings.CORE[section]["restart"]})
 
     async def settings_plugin(self, request):
         name = request.match_info["name"]
-        cls = self.hub.plugin_class(name)  # validates the name
-        body = await request.json()
+        try:
+            cls = self.hub.plugin_class(name)  # validates the name
+        except ModuleNotFoundError as err:
+            if err.name != f"hub.plugins.{name}":
+                raise
+            raise KeyError(f"unknown integration {name}")
+        body = await _body(request)
         enabled = body.get("enabled")
         was_running = name in self.hub.plugins
         self.hub.cfg.set_plugin(name, cls.schema, body.get("values"), enabled)
@@ -439,12 +505,12 @@ class WebServer:
         return _json(self.hub.attention(include_dismissed=bool(request.query.get("all"))))
 
     async def attention_dismiss(self, request):
-        body = await request.json() if request.can_read_body else {}
+        body = await _body(request) if request.can_read_body else {}
         self.hub.dismiss_attention(request.match_info["id"], bool(body.get("dismissed", True)))
         return _json({"ok": True})
 
     async def onboarding(self, request):
-        body = await request.json()
+        body = await _body(request)
         self.hub.store.set("onboarding.done", bool(body.get("done", True)))
         return _json({"ok": True})
 

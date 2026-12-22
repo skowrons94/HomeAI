@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -118,7 +119,7 @@ def test_reject_unrelated():
     fit = S.fit_single(other, ref, S.THRESH_SUB)
     assert fit["status"] == "rejected", fit
     refs = windows_for(fake_cues(seed=1), 7200)
-    fit = S.fit_windows(other, refs, S.THRESH_AUDIO)
+    fit = S.fit_windows(other, refs)
     assert fit["status"] == "rejected", fit
 
 
@@ -148,37 +149,33 @@ def test_align_against_speech():
     assert len(refs) == 6
     for a, b in [(1.0, -7.3), (23.976 / 25, -7.3), (25 / 23.976, 12.4)]:
         sub = shifted(true, a, b)
-        fit = S.fit_windows(sub, refs, S.THRESH_AUDIO)
+        fit = S.fit_windows(sub, refs)
         assert fit["status"] == "adapted", (a, b, fit)
         err = worst_error(fit["scale"], fit["offset"], sub, true)
         assert err < 0.1, (a, b, fit, err)
-    fit = S.fit_windows(true, refs, S.THRESH_AUDIO)
+    fit = S.fit_windows(true, refs)
     assert fit["status"] == "in_sync", fit
 
 
-def test_combine_windows():
-    A = S.SCALES
-    # five windows agree on (1.0, 7.3); the other scales have drifting offsets
-    wins = []
-    for i in range(5):
-        w = {a: (7.3 + (a - 1) * 3000 * (i + 1) + 40 * (a != 1), 0.1) for a in A}
-        w[1.0] = (7.3 + 0.05 * i, 0.7)
-        wins.append(w)
-    a, b, agree, valid = S.combine_windows(wins, 0.3)
-    assert a == 1.0 and abs(b - 7.3) < 0.3 and agree == 5 and valid == 5
-    # an empty window (no speech) is ignored; one outlier does not matter
-    wins[2][1.0] = (90.0, 0.8)
-    wins.append({})
-    a, b, agree, valid = S.combine_windows(wins, 0.3)
-    assert a == 1.0 and agree == 4 and valid == 5
-    # 25/24 consistent across windows beats a scale-1 fit that drifts
-    wins = [{1.0: (3.0 * i, 0.5), 25 / 24: (-2.0, 0.6)} for i in range(1, 5)]
-    a, b, agree, _ = S.combine_windows(wins, 0.3)
-    assert abs(a - 25 / 24) < 1e-9 and agree == 4
-    # windows that disagree: only 1 agrees -> fit_windows would reject (agree < 2)
-    wins = [{1.0: (10.0 * i, 0.6)} for i in range(1, 5)]
-    assert S.combine_windows(wins, 0.3)[2] == 1
-    assert S.combine_windows([{}, {}], 0.3) is None
+def test_other_cut_is_not_in_sync():
+    """25 (or 3) more seconds in the middle: the average still looks good, half of the film is off."""
+    true = fake_cues(seed=1)
+    ref = S.Ref([(a, b) for a, b, _ in true])
+    refs = windows_for(true, 7200)
+    for extra in (3, 25, -10):
+        for at in (0.3, 0.5, 0.7):
+            cut = [(a + (extra if a > at * 7200 else 0), b + (extra if a > at * 7200 else 0), t) for a, b, t in true]
+            fit = S.fit_single(cut, ref)
+            assert fit["status"] == "rejected" and fit["why"] in ("cut", "score"), (extra, at, fit)
+            fit = S.fit_windows(cut, refs)
+            assert fit["status"] == "rejected", (extra, at, fit)
+
+
+def test_blind_reference():
+    true = fake_cues(seed=1)
+    loud = [S.Ref([(w, w + S.WIN_LEN)], w, w + S.WIN_LEN) for w in S.window_starts(7200)]
+    fit = S.fit_windows(true, loud)
+    assert fit["status"] == "rejected" and fit["why"] == "blind", fit
 
 
 def test_speech_parsing_and_windows():
@@ -187,7 +184,7 @@ def test_speech_parsing_and_windows():
     assert S.speech_from_silence(err, 180, 1000) == [(1000.0, 1002.5), (1004.0, 1170.0)]
     ws = S.window_starts(7200)
     assert len(ws) == 6 and ws[0] >= 360 and ws[-1] + S.WIN_LEN <= 6840 + 1
-    assert S.window_starts(150) == []
+    assert S.window_starts(100) == []
 
 
 def test_ranking():
@@ -214,6 +211,12 @@ class FakeProviders:
 
     def os_quota_left(self):
         return True
+
+    def os_left(self, prio=0):
+        return 5
+
+    def os_quota(self):
+        return {"limit": 5, "remaining": 5, "reset": 0, "until": 0}
 
     async def open(self):
         pass
@@ -714,7 +717,7 @@ def test_manual_pick_outcomes():
         assert max(abs(a - t[0]) for (a, _, _), t in zip(out, true)) < 0.1
         # forcing a rejected one keeps its text
         res = asyncio.run(subs.do_pick(v, S.Cand("subdl", "wrong", lang="it"), force=True))
-        assert res["outcome"] == "unverified" and "kept as is" in res["message"], res
+        assert res["outcome"] == "unverified" and "not verified" in res["message"], res
         # an English pick lands next to the Italian one, state of the Italian file untouched
         before_state = dict(subs.state(str(video)))
         asyncio.run(subs.do_pick(v, S.Cand("subdl", "good", lang="en"), lang="en", force=True))
@@ -822,9 +825,13 @@ def test_scan_waits_for_quota_load_and_other_jobs():
         subs.providers.configured = lambda: ["opensubtitles"]
         subs.store.set("media.subs.quota.opensubtitles", {"until": time.time() + 3600})
         subs.providers.os_quota_left = lambda: False
+        subs.providers.os_left = lambda prio=0: 0
         asyncio.run(sc.tick())
         assert not done and "quota" in sc.status()["reason"]
         subs.providers.os_quota_left = lambda: True
+        asyncio.run(sc.tick())
+        assert not done and sc.status()["reason"] == "keeping downloads"  # some left, but not for the scan
+        subs.providers.os_left = lambda prio=0: 1
         os.getloadavg = lambda: (5.0, 1.0, 1.0)
         asyncio.run(sc.tick())
         assert not done and sc.status()["reason"] == "CPU busy"
@@ -854,14 +861,14 @@ def test_scan_skips_italian_audio_and_embedded_and_revisits_translations():
         old = S.probe
         S.probe = fake_probe
         try:
-            st = asyncio.run(subs.fetch(v, check_audio=True, scan=True))
+            st = asyncio.run(subs.fetch(v, check_audio=True, prio=S.SCAN))
             assert st["status"] == "skipped" and "audio" in st["message"]
 
             async def probe_emb(path):
                 return {"duration": 100.0, "fps": 24.0, "audio": ["en"], "subs": [(0, "subrip", "it")]}
             S.probe = probe_emb
             v2 = S.Video(str(d.parent / "Todo C (2020)" / "Todo C (2020).mkv"), title="Todo C")
-            st = asyncio.run(subs.fetch(v2, check_audio=True, scan=True))
+            st = asyncio.run(subs.fetch(v2, check_audio=True, prio=S.SCAN))
             assert st["status"] == "skipped" and "embedded" in st["message"]
         finally:
             S.probe = old
@@ -878,8 +885,265 @@ def test_scan_skips_italian_audio_and_embedded_and_revisits_translations():
         v3 = S.Video(item["path"], title="Todo D")
         item["has_sub"] = False
         subs.store.delete(f"media.subs.{S.sha(item['path'])}")
-        st = asyncio.run(subs.fetch(v3, scan=True))
+        st = asyncio.run(subs.fetch(v3, prio=S.SCAN))
         assert st["status"] == "not_found" and not subs._pending()
+
+
+# --------------------------------------------------------------------------- is it for our video at all
+
+def cand(release="", hash_match=False, forced=False, **data):
+    return S.Cand("opensubtitles", "1", release=release, hash_match=hash_match, forced=forced, data=data)
+
+
+def test_mismatch():
+    from hub.plugins.media.subs_match import mismatch
+    lost = S.Video("/s/Lost/Lost - S05E05.mkv", title="Lost", season=5, episode=5, tmdb_id="4607", release="Lost - S05E05")
+    for name, why in [("lost.girl.s05e05.sub.ita.subsfactory", "title"), ("Lost.S05E05.HDTV.XviD-XOR", ""),
+                      ("Lost.5x05.This.Place.Is.Death", ""), ("Lost.S05E06.HDTV", "episode"), ("lost.505.hdtv", ""),
+                      ("lost.0505.hdtv.xvid-notv.cd1", "parts"), ("Lost.S05.COMPLETE.720p", ""), ("Lost S05E04-E05", "")]:
+        assert mismatch(lost, cand(name)) == why, (name, mismatch(lost, cand(name)))
+    assert mismatch(lost, cand("Lost.S05E05", parent_tmdb_id=99)) == "title"
+    assert mismatch(lost, cand("x", season=5, episode=6)) == "episode"
+    assert mismatch(lost, cand("lost.girl.s05e05", hash_match=True)) == ""      # the very file
+    shield = S.Video("/s/x.mkv", title="Agents of SHIELD", season=1, episode=2)
+    assert mismatch(shield, cand("Marvels.Agents.of.SHIELD.S01E02.WEB")) == ""
+    # a show numbered straight through its seasons: the bare number is the episode, not season + episode
+    naruto = S.Video("/s/x.mkv", title="Naruto Shippuden", season=3, episode=55, absolute=True)
+    assert mismatch(naruto, cand("[HorribleSubs] Naruto Shippuuden - 302 [720p]")) == "episode"
+    assert mismatch(naruto, cand("55-------SBO-SoFT")) == "" == mismatch(naruto, cand("Naruto Shippuuden 055-056"))
+    assert mismatch(naruto, cand("355__SUB__Italian_[ITA]")) == "episode"
+    # films
+    rocky = S.Video("/m/r.mkv", title="Rocky sono io", year=2026, tmdb_id="7", release="Rocky sono io (2026) 1080p web-dl")
+    assert mismatch(rocky, cand("I Play Rocky (2026) 1080p CAM x264-CineFlix", tmdb_id=7)) == "cam"
+    assert mismatch(rocky, cand("I.Play.Rocky.2026.2160p.WEB", tmdb_id=7, title="I Play Rocky")) == ""
+    assert mismatch(rocky, cand("whatever", tmdb_id=8)) == "title"
+    film = S.Video("/m/n.mkv", title="Naruto Shippuden the Movie", year=2007)
+    assert mismatch(film, cand("The Simpsons Movie(Best quality)", title="The Simpsons Movie", year=2007)) == "title"
+    assert mismatch(film, cand("Naruto.Shippuuden.Movie", title="Gekijo-ban Naruto Shippuden", year=2007)) == ""
+    assert mismatch(film, cand("x", title="Naruto", year=1999)) == "title"
+    assert mismatch(film, cand("x", forced=True)) == "forced"
+
+
+# --------------------------------------------------------------------------- embedded timings (Matroska index)
+
+def ebml(ident: int, *parts) -> bytes:
+    data = b"".join(p if isinstance(p, bytes) else p.to_bytes(max(1, (p.bit_length() + 7) // 8), "big") for p in parts)
+    return ident.to_bytes((ident.bit_length() + 7) // 8, "big") + (len(data) | 1 << 56).to_bytes(8, "big") + data
+
+
+def fake_mkv(cues, lang=b"eng", forced=0) -> bytes:
+    info = ebml(0x1549A966, ebml(0x2AD7B1, 1_000_000))
+    tracks = ebml(0x1654AE6B, ebml(0xAE, ebml(0xD7, 1), ebml(0x83, 1), ebml(0x86, b"V_X")),
+                  ebml(0xAE, ebml(0xD7, 2), ebml(0x83, 0x11), ebml(0x86, b"S_TEXT/UTF8"), ebml(0x22B59C, lang), ebml(0x55AA, forced)))
+    index = ebml(0x1C53BB6B, *(ebml(0xBB, ebml(0xB3, int(a * 1000)), ebml(0xB7, ebml(0xF7, 2), ebml(0xB2, int((b - a) * 1000))))
+                               for a, b, _ in cues))
+    film = ebml(0x1F43B675, b"\0" * 300_000)
+    head = lambda at: ebml(0x114D9B74, ebml(0x4DBB, ebml(0x53AB, 0x1C53BB6B), ebml(0x53AC, at.to_bytes(8, "big"))))  # noqa: E731
+    at = len(head(0)) + len(info) + len(tracks) + len(film)
+    return ebml(0x1A45DFA3, b"") + ebml(0x18538067, head(at), info, tracks, film, index)
+
+
+def test_embedded_times_from_the_index():
+    from hub.plugins.media import mkv_index, subs_ref
+    cues = fake_cues(n=400, seed=7, texts=EN)
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "a.mkv"
+        p.write_bytes(fake_mkv(cues))
+        t, = mkv_index.subtitle_tracks(str(p))
+        assert t["lang"] == "eng" and len(t["cues"]) == 400 and abs(t["cues"][9][0] - cues[9][0]) < 0.002
+        assert len(subs_ref.from_index([t], cues[-1][1])) == 400
+        assert subs_ref.from_index([{**t, "forced": True}], cues[-1][1]) == []
+        for junk in (b"", b"RIFFxxxx" * 9, fake_mkv(cues)[:302_000], os.urandom(500)):
+            p.write_bytes(junk)
+            assert mkv_index.subtitle_tracks(str(p)) == []
+        # picture subtitles: show / clear events without durations, one "clear" missing
+        cues = fake_cues(n=400, seed=7, gap=(0.5, 20.0))
+        ev = sorted(x for a, b, _ in cues for x in (a, b))
+        del ev[101]
+        iv = subs_ref.intervals({"codec": "S_HDMV/PGS", "cues": [(x, None) for x in ev]}, cues[-1][1])
+        assert S.fit_single(cues, S.Ref(iv))["status"] == "in_sync"
+
+
+# --------------------------------------------------------------------------- queue, quota, choices
+
+def test_queue_order_and_preemption():
+    from hub.plugins.media.subs_queue import IMPORT, MANUAL, SCAN, JobQueue, Preempted
+
+    async def run():
+        q, log = JobQueue(), []
+
+        async def job(name, prio, secs=0.02, protect=False):
+            try:
+                async with q.slot(prio, name) as j:
+                    log.append(name)
+                    if protect:
+                        with j.uncut():
+                            await asyncio.sleep(secs)
+                            log.append(name + " saved")
+                    await asyncio.sleep(secs)
+                    log.append(name + " end")
+            except Preempted:
+                log.append(name + " off")
+        tasks = [asyncio.ensure_future(job("scan", SCAN, 5))]
+        await asyncio.sleep(0.01)
+        tasks += [asyncio.ensure_future(job(n, p)) for n, p in (("import", IMPORT), ("manual", MANUAL))]
+        await asyncio.gather(*tasks)
+        assert log == ["scan", "scan off", "manual", "manual end", "import", "import end"], log
+        assert not q.locked()
+        log.clear()     # a protected stretch finishes first; an import is not interrupted
+        a = asyncio.ensure_future(job("scan", SCAN, 0.03, True))
+        await asyncio.sleep(0.01)
+        await job("manual", MANUAL)
+        await a
+        assert log == ["scan", "scan saved", "scan off", "manual", "manual end"], log
+        log.clear()
+        a = asyncio.ensure_future(job("import", IMPORT))
+        await asyncio.sleep(0.01)
+        await job("manual", MANUAL)
+        await a
+        assert log == ["import", "import end", "manual", "manual end"], log
+        # stopping the plugin is a real cancellation
+        a = asyncio.ensure_future(job("scan", SCAN, 5))
+        await asyncio.sleep(0.01)
+        a.cancel()
+        try:
+            await a
+            raise AssertionError
+        except asyncio.CancelledError:
+            pass
+        assert not q.locked()
+    asyncio.run(run())
+
+
+def test_quota_is_kept_for_people():
+    from hub.plugins.media.subs_queue import IMPORT, MANUAL, RETRY, SCAN
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp) / "t.db")
+        p = S.Providers({"opensubtitles_api_key": "k"}, store, "it")
+        left = lambda: [p.os_left(x) for x in (MANUAL, IMPORT, RETRY, SCAN)]  # noqa: E731
+        assert left() == [5, 5, 3, 2]
+        soon = lambda h: datetime.fromtimestamp(time.time() + h * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")  # noqa: E731
+        ans = {"link": "http://dl/x", "requests": 3, "remaining": 2, "reset_time_utc": soon(9)}
+        p.session = FakeSession([("/download", lambda kw: Resp(dict(ans))), ("dl/x", Resp(b"srt"))])
+        assert asyncio.run(p.download(S.Cand("opensubtitles", "5"))) == b"srt"
+        assert left() == [2, 2, 0, 0] and p.os_quota()["limit"] == 5
+        ans.update(remaining=2, reset_time_utc=soon(0.5))       # nobody used them: free for all before the reset
+        asyncio.run(p.download(S.Cand("opensubtitles", "5")))
+        assert left() == [2, 2, 2, 2]
+        ans.update(requests=5, remaining=0, reset_time_utc=soon(9))
+        asyncio.run(p.download(S.Cand("opensubtitles", "5")))
+        assert left() == [0, 0, 0, 0] and p.os_quota()["reset"] > time.time() + 8 * 3600
+        store.set(S.QUOTA_KEY, {**store.get(S.QUOTA_KEY), "until": time.time() - 1, "reset": time.time() - 1})
+        assert left() == [5, 5, 3, 2]      # a new day
+
+
+def film(tmp, files, cues=None):
+    d = Path(tmp) / "movies" / "Film (2020)"
+    d.mkdir(parents=True)
+    video = d / "Film (2020) 1080p.mkv"
+    video.write_bytes(random.Random(1).randbytes(200_000))
+    if cues:
+        (d / "Film (2020) 1080p.en.srt").write_text(S.format_srt(cues), encoding="utf-8")
+    subs, sent = make(tmp, files)
+    return d, S.Video(str(video), title="Film", year=2020, release="Film.2020.1080p"), subs, sent
+
+
+def test_near_misses_become_a_choice_without_a_second_download():
+    true = fake_cues(n=400, seed=7)
+    half = true[200][0]
+    cut = [(a + (20 if a > half else 0), b + (20 if a > half else 0), t) for a, b, t in true]
+    with tempfile.TemporaryDirectory() as tmp:
+        d, v, subs, _ = film(tmp, {"cut": S.format_srt(cut).encode()}, fake_cues(n=400, seed=7, texts=EN))
+        st = asyncio.run(subs.fetch(v))
+        assert st["status"] == "not_found" and "part of the video" in st["message"], st
+        assert [o["id"] for o in st["options"]] == ["cut"] and not (d / "Film (2020) 1080p.it.srt").exists()
+        o = st["options"][0]
+        res = asyncio.run(subs.do_pick(v, S.Cand(o["provider"], o["id"], release=o["release"]), force=True))
+        assert res["outcome"] == "unverified" and subs.providers.downloaded == ["cut"]
+        assert subs.state(v.path)["options"] == [] and (d / "Film (2020) 1080p.it.srt").exists()
+
+
+def test_daily_limit_waits_for_the_reset_and_restart_leaves_no_ghost():
+    with tempfile.TemporaryDirectory() as tmp:
+        d, v, subs, _ = film(tmp, {"x": b""})
+        reset = time.time() + 7200
+        subs.providers.configured = lambda: ["opensubtitles"]
+        subs.providers.search = lambda v, lang=None: asyncio.sleep(0, result=[S.Cand("opensubtitles", "9", release="Film.2020")])
+        subs.providers.os_left = lambda prio=0: 0
+        subs.providers.os_quota = lambda: {"limit": 5, "remaining": 0, "reset": reset, "until": reset}
+        st = asyncio.run(subs.fetch(v))
+        assert st["status"] == "not_found" and st["blocked_until"] >= reset and "limit" in st["message"], st
+        assert not subs.providers.downloaded and not st.get("rejected")
+        item, = subs._pending().values()
+        assert item["next"] >= reset
+        asyncio.run(subs.retry())       # not yet
+        assert subs._pending()[S.sha(v.path)]["next"] == item["next"]
+        # killed in the middle: not "searching" for ever
+        subs._set(v, status="searching", job={"kind": "auto", "phase": "running"})
+        seen = subs.view(v.path)
+        assert seen["status"] == "none" and seen["job"]["phase"] == "done" and not seen["job"]["ok"]
+
+
+def test_manual_request_takes_over_from_the_scan():
+    true = fake_cues(n=400, seed=7)
+    with tempfile.TemporaryDirectory() as tmp:
+        d, v, subs, _ = film(tmp, {"good": S.format_srt(true).encode()}, fake_cues(n=400, seed=7, texts=EN))
+        other = d.parent / "Other (2021)" / "Other (2021).mkv"
+        other.parent.mkdir()
+        other.write_bytes(b"x" * 1000)
+        slow = asyncio.Event
+        real = subs.providers.search
+
+        async def search(vid, lang=None):
+            if "Other" in vid.path:
+                await slow().wait()     # a scan step that takes for ever
+            return await real(vid, lang)
+        subs.providers.search = search
+
+        async def run():
+            scan = asyncio.ensure_future(subs.scan_one(S.Video(str(other), title="Other")))
+            await asyncio.sleep(0.05)
+            subs.spawn(v, manual=True)
+            assert subs.view(v.path)["progress"]["stage"]
+            assert await asyncio.wait_for(scan, 5) == "preempted"
+            for _i in range(400):
+                if v.path not in subs._running:
+                    break
+                await asyncio.sleep(0.02)
+        asyncio.run(run())
+        st = subs.state(v.path)
+        assert st["status"] == "in_sync" and st["job"]["phase"] == "done" and st["job"]["ok"], st
+        assert subs.state(str(other)) is None and not subs.progress and not subs.queue.locked()
+
+
+def test_speech_is_remembered_and_stops_early():
+    true = fake_cues(n=1050, seed=1)
+    calls = []
+    iv = speech_intervals(true)
+
+    async def fake_window(path, start, center):
+        calls.append(start)
+        return [(max(a, start), min(b, start + S.WIN_LEN)) for a, b in iv if b > start and a < start + S.WIN_LEN]
+    old, S.sample_window = S.sample_window, fake_window
+    old_ff, S.have_ffmpeg = S.have_ffmpeg, lambda: True
+    old_probe = S.probe
+
+    async def fake_probe(path):
+        return {"duration": 7200.0, "fps": 24.0, "audio": ["en"], "channels": [6], "subs": []}
+    S.probe = fake_probe
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            d, v, subs, _ = film(tmp, {"good": S.format_srt(shifted(true, 1.0, -4.0)).encode()})
+            st = asyncio.run(subs.fetch(v))
+            assert st["status"] == "adapted" and abs(st["offset"] - 4.0) < 0.35, st
+            assert len(calls) == 3      # start, middle and end were enough
+            asyncio.run(subs.do_adapt_auto(v, "Film (2020) 1080p.it.srt"))
+            assert len(calls) == 3      # remembered
+            os.utime(v.path, (1, 1))    # another file under the same name
+            asyncio.run(subs.do_adapt_auto(S.Video(v.path), "Film (2020) 1080p.it.srt"))
+            assert len(calls) == 6
+    finally:
+        S.sample_window, S.have_ffmpeg, S.probe = old, old_ff, old_probe
 
 
 if __name__ == "__main__":

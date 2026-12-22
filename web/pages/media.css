@@ -186,3 +186,47 @@
 .m-gctl { flex-wrap: wrap; }
 .tabs { overflow-x: auto; }
 .tabs button { white-space: nowrap; }
+
+/* exploring: entry points, filter chips and sheet, people, sagas */
+.m-entry { display: flex; flex-direction: column; margin-top: 2px; }
+a.chip.g, a.chip.g:hover { text-decoration: none; }
+.m-chips .chip.g { display: inline-flex; align-items: center; justify-content: center; }
+.m-tail { display: grid; place-items: center; min-width: 44px; }
+.m-tail:empty { display: none; }
+.m-more .empty { width: 100%; }
+.m-sortsel { min-width: 0; }
+.m-active { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 12px; }
+.m-active:empty { display: none; }
+.m-chip { min-height: 44px; padding: 0 14px; border: 0; border-radius: 999px; cursor: pointer; font-size: 14px;
+  background: var(--surface-2); color: var(--text); display: inline-flex; align-items: center; gap: 8px; max-width: 100%; }
+.m-chip.on { background: var(--accent); color: var(--accent-text); }
+.m-fgroup { display: flex; flex-direction: column; gap: 8px; }
+.m-fgroup h3, .m-h3 { margin: 0; font-size: 15px; }
+.m-fchips { display: flex; gap: 8px; flex-wrap: wrap; }
+.m-filters { gap: 18px; }
+.m-filters select, .m-filters input { min-height: 44px; }
+.m-filters select { flex: 1; min-width: 0; }
+.m-filters input { width: 100%; box-sizing: border-box; }
+/* always within reach of the thumb, over the scrolling sheet */
+.m-ffoot { position: sticky; bottom: -20px; display: flex; gap: 10px; padding: 12px 0; background: var(--surface); }
+.sheet .m-ffoot button { min-height: 48px; }
+.m-ffoot button.primary { flex: 1; }
+.m-people { display: flex; gap: 10px; overflow-x: auto; padding: 2px 2px 8px; scrollbar-width: thin; }
+.m-people:empty { display: none; }
+.m-person { flex: none; width: 88px; padding: 0; border: 0; border-radius: 12px; background: none; color: var(--text);
+  cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 4px; text-align: center; }
+.m-person img, .m-person .m-noface { width: 72px; height: 72px; border-radius: 50%; object-fit: cover; background: var(--surface-2); }
+.m-noface { display: grid; place-items: center; flex: none; color: var(--muted); }
+.m-person b { font-size: 12px; line-height: 1.2; font-weight: 600; }
+.m-person span { font-size: 11px; line-height: 1.2; color: var(--muted); }
+.m-person b, .m-person span:last-child { max-width: 100%; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.m-credit { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.m-name { font-size: 14px; }
+.m-reshead { flex-wrap: wrap; justify-content: space-between; }
+.m-phead { display: flex; gap: 14px; align-items: center; margin: 4px 0 12px; }
+.m-phead > button { flex: none; min-width: 44px; min-height: 44px; align-self: flex-start; }
+.m-phead img, .m-phead .m-noface { width: 100px; height: 140px; border-radius: 14px; object-fit: cover; background: var(--surface-2); flex: none; }
+.m-phead h1 { font-size: 24px; margin: 0; }
+.m-bio { margin: 0; line-height: 1.5; cursor: pointer; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.m-bio.open { display: block; }
+.poster .y { max-width: 100%; }

@@ -37,6 +37,7 @@ from aiohttp import web
 
 from ...core import Plugin
 from ...i18n import _
+from . import explore
 from .downloads import Downloads
 from .files import file_response, hid
 from .indexers import Indexers, Query, magnet
@@ -177,7 +178,7 @@ class MediaPlugin(Plugin):
         hub.every(3600, self.indexers.probe, "indexer probe")
         hub.every(6 * 3600, self._scan, "library scan", initial_delay=5)
         hub.every(15 * 60, self.watcher.tick, "watchlist", initial_delay=90)
-        hub.every(6 * 3600, self.subtitles.retry, "subtitle retry", initial_delay=600)
+        hub.every(300, self.subtitles.retry, "subtitle retry", initial_delay=300)
         hub.every(120, self.scanner.tick, "subtitle scan", initial_delay=240)
 
     async def _sync_download_dir(self, path: str):
@@ -331,6 +332,8 @@ class MediaPlugin(Plugin):
             web.get("/subtitles", self.r_subs_get),
             web.post("/subtitles", self.r_subs_post),
             web.get("/subtitles/list", self.r_subs_list),
+            web.get("/subtitles/progress", self.r_subs_progress),
+            web.post("/subtitles/auto", self.r_subs_auto),
             web.post("/subtitles/search", self.r_subs_search),
             web.post("/subtitles/pick", self.r_subs_pick),
             web.post("/subtitles/adapt", self.r_subs_adapt),
@@ -340,6 +343,7 @@ class MediaPlugin(Plugin):
             web.post("/library/scan", self.r_scan),
             web.get("/indexers", lambda r: _json(self._indexer_info())),
             web.post("/indexers/test", self.r_indexers_test),
+            *explore.routes(self),
         ]
 
     async def r_discover(self, request):
@@ -395,6 +399,7 @@ class MediaPlugin(Plugin):
         t, id_ = request.match_info["type"], request.match_info["id"]
         item = await self.metadata.details(t, id_)
         self._flag([item])
+        self._flag(item.get("similar") or [])
         key = f"{t}:{item['id']}"
         item["watch"] = self.watcher.get(key)
         item["downloads"] = self.downloads.active_for(key)
@@ -404,7 +409,7 @@ class MediaPlugin(Plugin):
             item["library_file"] = (await asyncio.to_thread(self.library.file_info, "m", m["path"])
                                     if m else None)
         if t == "series":
-            show = self.library.find_show(item.get("titles") or [item["title"]])
+            show = self.library.find_show(item.get("titles") or [item["title"]], item.get("year"))
             item["library_path"] = show["path"] if show else None
             have = self.library.episodes(show)
             for s in item.get("seasons", []):
@@ -416,7 +421,7 @@ class MediaPlugin(Plugin):
         season = int(request.match_info["season"])
         item = await self.metadata.details(t, id_)
         eps = await self.metadata.episodes(t, item["id"], season)
-        show = self.library.find_show(item.get("titles") or [item["title"]])
+        show = self.library.find_show(item.get("titles") or [item["title"]], item.get("year"))
         have = self.library.episodes(show)
         paths = self.library.episode_paths(show, season)
         busy = {(d["season"], d["episode"]): d for d in self.downloads.active_for(f"{t}:{item['id']}")}
@@ -576,7 +581,7 @@ class MediaPlugin(Plugin):
         subs = self.subtitles
         if not subs.allowed(path):
             return _json({"error": _("path is outside the library")}, 400)
-        states = [subs.state(p) or {"path": p, "status": "none"} for p in subs.videos_in(path)]
+        states = [subs.view(p) or {"path": p, "status": "none"} for p in await asyncio.to_thread(subs.videos_in, path)]
         return _json({"language": subs.lang, "states": states})
 
     async def r_subs_post(self, request):
@@ -633,6 +638,19 @@ class MediaPlugin(Plugin):
 
     async def r_subs_list(self, request):
         return await self._sub_call(request, lambda v, b: self.subtitles.listing(v), post=False)
+
+    async def r_subs_progress(self, request):
+        """Light enough to ask every second: {busy, state} of one video, nothing read from disk."""
+        async def go(v, _b):
+            return {"busy": v.path in self.subtitles._running, "state": self.subtitles.view(v.path) or {}}
+        return await self._sub_call(request, go, post=False)
+
+    async def r_subs_auto(self, request):
+        """The one button: find, check and save a subtitle in the first language."""
+        async def go(v, _b):
+            self.subtitles.spawn(v, manual=True)
+            return {"started": True}
+        return await self._sub_call(request, go)
 
     async def r_subs_search(self, request):
         return await self._sub_call(request, lambda v, b: self.subtitles.search_online(v, b.get("langs")))

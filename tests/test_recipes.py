@@ -299,6 +299,38 @@ def test_scaling_countable_whole_pieces():
     assert parse.format_ingredient(p, 0.5, "it") == "100 g di farina"
 
 
+
+def test_local_addresses_refused_in_italian_too():
+    """The check looked for "not allowed" in the translated message: in Italian every LAN address passed."""
+    from hub import i18n
+    from hub.plugins.recipes import sources
+    old = i18n.language()
+    try:
+        for lang in ("it", "en"):
+            i18n.set_language(lang)
+            for url in ("http://192.168.1.1/", "http://127.0.0.1:8080/api/state", "http://[::1]/",
+                        "http://10.0.0.2/x", "http://casa.local/", "http://localhost/"):
+                try:
+                    sources.check_url(url)
+                    raise AssertionError((lang, url))
+                except ValueError:
+                    pass
+            assert sources.check_url("https://example.com/r") == "https://example.com/r"
+            assert sources.check_url("http://93.184.216.34/r")
+    finally:
+        i18n.set_language(old)
+
+
+def test_long_iso_durations_and_bounded_caches():
+    from hub.plugins.recipes import parse, sources
+    assert parse.minutes("P0Y0M0DT0H35M0.000S") == 35
+    assert parse.minutes("P0DT1H5M") == 65 and parse.minutes("PT45M") == 45 and parse.minutes("PT1H30M0S") == 90
+    cache = {}
+    for i in range(10):
+        sources._remember(cache, i, i, 3)
+    assert list(cache) == [7, 8, 9]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

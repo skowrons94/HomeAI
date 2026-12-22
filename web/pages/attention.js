@@ -29,7 +29,7 @@ async function coreSheet(section) {
   if (!c) return;
   const { renderForm } = await import(`./settings.js?v=${window.CASA_V}`);
   const form = renderForm(c.schema || [], c.values || {});
-  const s = sheet(c.title, [form.el, h("button.primary.lg", { onclick: (e) => act(async () => {
+  const s = sheet(t(c.title), [form.el, h("button.primary.lg", { onclick: (e) => act(async () => {
     const r = await api(`settings/core/${section}`, { method: "PUT", body: { values: form.values() } });
     toast(r.restart ? t("Saved - restart to apply") : t("Saved"));
     s.close(); refreshState().catch(() => {});

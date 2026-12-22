@@ -323,7 +323,7 @@ class Hub:
                 except asyncio.CancelledError:
                     raise
                 except Exception as err:
-                    log.warning("%s failed: %s", name or fn.__qualname__, err,
+                    log.warning("%s failed: %s", name or fn.__qualname__, str(err) or type(err).__name__,
                                 exc_info=log.isEnabledFor(logging.DEBUG))
                 await asyncio.sleep(seconds)
 

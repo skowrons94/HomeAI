@@ -177,24 +177,34 @@ class MusicBrainz:
         hit = self.store.get(key)
         if isinstance(hit, dict) and time.time() - hit.get("ts", 0) < ttl:
             return hit["data"]
+        data = await self._request(path, params)
+        self.store.set(key, {"ts": time.time(), "data": data})
+        return data
+
+    async def _request(self, path: str, params: dict, retry: bool = False) -> dict:
+        """One rate-limited request. ``retry``: try once more when MusicBrainz says it is busy."""
         await self.limiter.wait()
+        busy = False
         try:
             async with self.session.get(MB + path, params=params, headers={"User-Agent": USER_AGENT},
                                         timeout=aiohttp.ClientTimeout(total=20)) as r:
-                if r.status in (429, 503):
-                    raise MetaError(_("MusicBrainz is busy, try again in a minute"))
-                if r.status >= 400:
+                busy = r.status in (429, 503)
+                if r.status >= 400 and not busy:
                     raise MetaError(_("MusicBrainz answered HTTP {code}", code=r.status))
-                data = await r.json(content_type=None)
+                data = None if busy else await r.json(content_type=None)
         except asyncio.TimeoutError as err:
             raise MetaError(_("MusicBrainz did not answer")) from err
         except aiohttp.ClientError as err:
             raise MetaError(_("MusicBrainz is not reachable")) from err
         except ValueError as err:
             raise MetaError(_("MusicBrainz sent an unexpected answer")) from err
+        if busy:
+            if retry:
+                await self.limiter.sleep(2)
+                return await self._request(path, params)
+            raise MetaError(_("MusicBrainz is busy, try again in a minute"))
         if not isinstance(data, dict):
             raise MetaError(_("MusicBrainz sent an unexpected answer"))
-        self.store.set(key, {"ts": time.time(), "data": data})
         return data
 
     async def search_artists(self, q: str) -> list[dict]:
@@ -210,7 +220,7 @@ class MusicBrainz:
         if not MBID.match(artist_mbid or ""):
             raise ValueError(_("Invalid artist"))
         groups, offset = [], 0
-        while offset < 300:
+        while offset < 1000:
             d = await self._get("/release-group", {"artist": artist_mbid, "type": "album|ep",
                                                    "limit": 100, "offset": offset})
             part = d.get("release-groups") or []
@@ -219,6 +229,30 @@ class MusicBrainz:
             if len(part) < 100 or offset >= d.get("release-group-count", 0):
                 break
         return sort_groups(groups)
+
+    async def browse_albums(self, tag: str, first: int, last: int, releases: tuple[int, int | None],
+                            offset: int = 0) -> dict:
+        """Studio albums by genre tag and/or first release year. MusicBrainz has no popularity, but the number
+        of pressings of an album (the ``releases`` field) is a good stand-in: callers go tier by tier.
+        → {count, items}; only the compact items are cached."""
+        lo, hi = releases
+        parts = ["primarytype:album", "NOT secondarytype:*", f"releases:[{int(lo)} TO {int(hi) if hi else '*'}]"]
+        if tag:
+            parts.append('tag:"%s"' % re.sub(r'["\\]', "", tag))
+        if first or last:
+            parts.append(f"firstreleasedate:[{int(first)}-01-01 TO {int(last)}-12-31]")
+        query = " AND ".join(parts).replace("AND NOT", "NOT")
+        key = "music.mb.browse." + hashlib.sha1(f"{query}@{offset}".encode()).hexdigest()
+        hit = self.store.get(key)
+        if isinstance(hit, dict) and time.time() - hit.get("ts", 0) < TTL:
+            return hit["data"]
+        params = {"query": query, "limit": 100, "offset": offset, "fmt": "json"}
+        d = await self._request("/release-group", params, retry=True)
+        groups = [g for g in d.get("release-groups") or [] if isinstance(g, dict)]
+        groups.sort(key=lambda g: -(g.get("count") or 0))
+        out = {"count": d.get("count") or 0, "items": [map_group(g) for g in groups]}
+        self.store.set(key, {"ts": time.time(), "data": out})
+        return out
 
     async def tracklist(self, group_mbid: str) -> list[dict]:
         if not MBID.match(group_mbid or ""):

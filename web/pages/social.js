@@ -89,7 +89,7 @@ async function renderDiary(el, st) {
   const state = { user: "", kind: "" };
   const chips = h("div.s-filters"), list = h("div.s-list"), more = h("div.s-more");
   fill(el, chips, list, more);
-  let last = null;
+  let last = null, asked = 0;   // a slower answer to an older filter must not overwrite a newer one
 
   const paintChips = () => fill(chips,
     (st.users || []).length > 1 && (st.users || []).map((u) =>
@@ -97,13 +97,15 @@ async function renderDiary(el, st) {
     KINDS.map(([k, l]) => h(`button.chipbtn${state.kind === k ? ".active" : ""}`, { onclick: () => { state.kind = k; load(true); } }, t(l))));
 
   async function load(reset) {
+    const my = reset ? ++asked : asked;
     if (reset) { last = null; fill(list, loading()); paintChips(); }
     const q = new URLSearchParams({ limit: PAGE });
     if (state.user) q.set("user", state.user);
     if (state.kind) q.set("kind", state.kind);
     if (last) q.set("before", last);
     let items;
-    try { items = await P(`feed?${q}`); } catch (e) { fill(list, h("div.empty", e.message)); fill(more); return; }
+    try { items = await P(`feed?${q}`); } catch (e) { if (my === asked) { fill(list, h("div.empty", e.message)); fill(more); } return; }
+    if (my !== asked) return;
     if (reset) fill(list);
     const cards = items.map(diaryCard).filter(Boolean);
     list.append(...cards);
@@ -121,12 +123,14 @@ async function renderRecipes(el) {
   const q = h("input", { type: "search", placeholder: t("Search shared recipes…") });
   const filters = h("div.s-filters"), grid = h("div.s-rgrid");
   fill(el, h("div.s-search", h("div.s-input", icon("search"), q)), filters, grid);
-  let allTags = [];
+  let allTags = [], asked = 0;
 
   async function load() {
+    const my = ++asked;
     let items;
     try { items = await P(`recipes?q=${enc(state.q)}&tag=${enc(state.tag)}`); }
-    catch (e) { fill(grid, h("div.empty", e.message)); return; }
+    catch (e) { if (my === asked) fill(grid, h("div.empty", e.message)); return; }
+    if (my !== asked) return;
     if (!state.q && !state.tag) allTags = [...new Set(items.flatMap((r) => r.tags || []))].sort();
     fill(filters, allTags.slice(0, 16).map((x) =>
       h(`button.chipbtn${state.tag === x ? ".active" : ""}`, { onclick: () => { state.tag = state.tag === x ? "" : x; load(); } }, x)));

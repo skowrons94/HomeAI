@@ -18,7 +18,7 @@ class FakeLibrary:
     def __init__(self, shows):
         self.shows = shows
 
-    def find_show(self, titles):
+    def find_show(self, titles, year=None):
         return self.shows.get(titles[0])
 
 
@@ -167,9 +167,164 @@ def test_dropped_share_waits_and_keeps_torrent():
             os.chmod(f"{tmp}/series", 0o700)
 
 
+def job(tmp, files, **kw):
+    for f in files:
+        touch(f"{tmp}/dl/{f}", 30_000_000)
+    return {"downloadDir": f"{tmp}/dl", "files": [{"name": f, "length": 30_000_000} for f in files]}
+
+
+def show_row(**kw):
+    return {"hash": "h", "type": "series", "title": "Show", "year": 2024, "season": 1, "episode": None,
+            "file_idx": None, "quality": "1080p", "data": {"titles": ["Show"], "id": "1"}, **kw}
+
+
+def test_unimported_videos_survive_the_cleanup():
+    for mode in ("move", "copy"):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = make(tmp, mode)
+            t = job(tmp, ["P/Show S01E01.mkv", "P/Show the other one.mkv", "P/sample.mkv"])
+            row = show_row()
+            asyncio.run(d._do_import(row, t))
+            assert row["data"]["left"] == 1, row["data"]
+            assert os.path.exists(f"{tmp}/dl/P/Show the other one.mkv")
+        with tempfile.TemporaryDirectory() as tmp:  # a two-film collection added as one film
+            d = make(tmp, mode)
+            row = show_row(type="movie", title="One", season=None)
+            asyncio.run(d._do_import(row, job(tmp, ["C/One.mkv", "C/Two.mkv"])))
+            assert row["data"]["left"] == 1 and len(os.listdir(f"{tmp}/dl/C")) >= 1
+
+
+def test_episode_numbers_inside_a_season():
+    class Restarting(AnimeMeta):
+        async def episodes(self, type_, id_, season):
+            return [{"episode": n, "title": f"Ep {n}"} for n in (1, 2, 3)]
+    with tempfile.TemporaryDirectory() as tmp:
+        d = make(tmp, "copy")
+        d.plugin.metadata = Restarting()
+        out = asyncio.run(d._do_import(show_row(season=2), job(tmp, ["P/Show - 01.mkv"])))
+        assert out[0].endswith("Show/Season 2/Show - S02E01 - Ep 1.mkv"), out
+        out = asyncio.run(d._do_import(show_row(season=None), job(tmp, ["P/Season 2/Show - 02.mkv"])))
+        assert out[0].endswith("Season 2/Show - S02E02 - Ep 2.mkv"), out
+
+
+def test_unwanted_files_are_not_looked_for():
+    with tempfile.TemporaryDirectory() as tmp:
+        d = make(tmp, "move")
+        t = job(tmp, ["P/Show.S01E01.mkv"])
+        t["files"] += [{"name": "P/Show.S01E02.mkv", "length": 30_000_000, "bytesCompleted": 0},
+                       {"name": "P/Show.S01E02.srt", "length": 10, "bytesCompleted": 0}]
+        t["wanted"] = [1, 0, 0]
+        out = asyncio.run(d._do_import(show_row(file_idx=0), t))
+        assert len(out) == 1 and not os.path.exists(f"{tmp}/dl/P"), out
+
+
+def test_interrupted_move_retries_with_the_same_names():
+    import errno
+    from hub.plugins.media import downloads as mod
+    with tempfile.TemporaryDirectory() as tmp:
+        d = make(tmp, "move")
+        t = job(tmp, ["P/Show S01E01.mkv", "P/Show S01E02.mkv"])
+        real, calls = mod.os.replace, []
+
+        def flaky(a, b):
+            calls.append(a)
+            if len(calls) == 2:
+                raise OSError(errno.EIO, "I/O error")
+            real(a, b)
+        mod.os.replace = flaky
+        try:
+            asyncio.run(d._do_import(show_row(), t))
+            raise AssertionError("should wait")
+        except mod.LibraryUnavailable:
+            pass
+        finally:
+            mod.os.replace = real
+
+        async def no_titles(row):
+            return {}
+        d._episode_titles = no_titles  # metadata unreachable on the retry
+        out = asyncio.run(d._do_import(show_row(), d.store.get("media.import.h")))
+        assert all(os.path.exists(p) for p in out) and len(out) == 2, out
+
+
+def test_remake_gets_its_own_folder():
+    from hub.plugins.media.library import Library
+    with tempfile.TemporaryDirectory() as tmp:
+        d = make(tmp, "move")
+        touch(f"{tmp}/series/Show (1980)/Season 1/Show S01E01.mkv", 5)
+        d.plugin.library = lib = Library(SimpleNamespace(hub=SimpleNamespace(store=d.store)),
+                                         {"series_dir": f"{tmp}/series"})
+        asyncio.run(lib.scan())
+        assert lib.find_show(["Show"], 1980) and lib.find_show(["Show"]) and not lib.find_show(["Show"], 2024)
+        assert d._show_dir(show_row()) == f"{tmp}/series/Show (2024)"
+
+
+def test_second_episode_of_a_pack_joins_the_first():
+    with tempfile.TemporaryDirectory() as tmp:
+        d = make(tmp, "move")
+
+        async def add(*a, **k):
+            return {"hash": "p"}
+        d.tr = SimpleNamespace(add=add)
+        item = {"type": "series", "id": "1", "title": "Show"}
+        for ep, idx in ((1, 0), (2, 1)):
+            asyncio.run(d.add(item, {"hash": "p", "name": "pack", "file_idx": idx}, 1, ep))
+        row = d.row("p")
+        assert row["data"]["idxs"] == [0, 1] and row["episode"] is None and row["season"] == 1, row
+
+
+def test_transmission_timeout_says_so():
+    from hub.plugins.media.transmission import Transmission, TransmissionError
+
+    class Slow:
+        def post(self, *a, **k):
+            raise asyncio.TimeoutError()
+    with tempfile.TemporaryDirectory() as tmp:
+        d = make(tmp, "move")
+        d.tr = Transmission({})
+        d.tr.http = Slow()
+        try:
+            asyncio.run(d.tr.call("torrent-get"))
+            raise AssertionError("no error")
+        except TransmissionError as err:
+            assert "torrent-get" in str(err), err
+        d.ok = True
+        asyncio.run(d.poll())
+        assert d.ok is True  # one slow answer is not an outage
+        asyncio.run(d.poll())
+        asyncio.run(d.poll())
+        assert d.ok is False and d.error
+
+
+def test_scans_see_new_files_and_survive_a_dropping_share():
+    import errno
+    from hub.plugins.media import library as mod
+    with tempfile.TemporaryDirectory() as tmp:
+        d = make(tmp, "move")
+        lib = mod.Library(SimpleNamespace(hub=SimpleNamespace(store=d.store)), {"movies_dir": f"{tmp}/movies"})
+
+        async def two():
+            first = asyncio.create_task(lib.scan())
+            await asyncio.sleep(0)  # the first one is running
+            touch(f"{tmp}/movies/Free Samples (2012)/Free Samples (2012).mkv", 5)
+            await lib.scan()
+            await first
+        asyncio.run(two())
+        assert lib.find_movie(["Free Samples"], 2012)
+        real = mod.os.scandir
+
+        def dropping(p):
+            if str(p).endswith("(2012)"):
+                raise OSError(errno.EHOSTDOWN, "Host is down")
+            return real(p)
+        mod.os.scandir = dropping
+        try:
+            asyncio.run(lib.scan())
+        finally:
+            mod.os.scandir = real
+        assert lib.stats()["movies"] == 1  # the index is kept
+
+
 if __name__ == "__main__":
-    test_series_pack_move()
-    test_movie_copy_single_file_from_pack()
-    test_anime_absolute_numbers()
-    test_dropped_share_waits_and_keeps_torrent()
-    print("4 tests passed")
+    ran = [fn() for name, fn in list(globals().items()) if name.startswith("test_")]
+    print(f"{len(ran)} tests passed")

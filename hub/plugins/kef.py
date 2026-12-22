@@ -84,9 +84,11 @@ class KefClient:
                     if not data:
                         raise ConnectionResetError("connection closed")
                     return data
-                except (OSError, asyncio.TimeoutError):
+                except (OSError, asyncio.TimeoutError) as err:
                     await self.close()
                     if attempt:
+                        if isinstance(err, asyncio.TimeoutError):   # its message is empty
+                            raise ConnectionError(_("Not reachable")) from err
                         raise
             raise ConnectionError(_("Not reachable"))
 
@@ -96,6 +98,7 @@ class KefClient:
         for i in range(len(reply) - 3):
             if reply[i] == 82 and reply[i + 1] == reg and reply[i + 2] == 0x81:
                 return reply[i + 3]
+        await self.close()   # half a reply: the rest must not be read as the next answer
         raise ConnectionError(f"unexpected reply {list(reply)}")
 
     async def set(self, reg: int, value: int) -> None:
@@ -126,6 +129,8 @@ class KefPlugin(Plugin):
         self.src: dict = {"on": False, "source": "Wifi", "standby_index": 1, "rl": False}
         self.volume = 0
         self.muted = False
+        self._known = False   # the speaker's settings have been read at least once
+        self._failures = 0    # polls failed in a row
 
     async def start(self):
         if not self.host:
@@ -142,11 +147,8 @@ class KefPlugin(Plugin):
                 "next": self.next, "previous": self.previous,
             },
         ))
-        try:
-            await self.refresh()
-        except Exception as err:
-            self.log.warning("KEF %s not reachable: %s", self.host, err)
-        self.hub.every(float(self.config.get("poll_interval", 10)), self.refresh, "kef poll")
+        await self.poll()
+        self.hub.every(float(self.config.get("poll_interval", 10)), self.poll, "kef poll")
 
     async def stop(self):
         await self.client.close()
@@ -155,17 +157,35 @@ class KefPlugin(Plugin):
         return {"host": self.host,
                 "standby": STANDBY[self.src["standby_index"]]}
 
-    async def refresh(self):
+    FAILS_BEFORE_UNAVAILABLE = 2   # one lost reply is common; don't flap
+
+    async def poll(self):
+        """``refresh`` for the background loop: a speaker that is off is normal, so it is
+        logged when it goes and when it comes back, not every few seconds."""
         try:
-            self.src = decode_source(await self.client.get(REG_SOURCE))
-            vol = await self.client.get(REG_VOLUME)
-            self.volume, self.muted = vol % 128, vol >= 128
-            playing = None
-            if self.src["on"] and self.src["source"] in ("Wifi", "Bluetooth"):
-                playing = (await self.client.get(REG_CONTROL)) == 129
-        except Exception:
-            self.hub.update(self.eid, available=False)
-            raise
+            await self.refresh()
+        except Exception as err:
+            self._failures += 1
+            msg = str(err) or type(err).__name__
+            if self._failures == 1:
+                self.log.warning("KEF %s not reachable: %s", self.host, msg)
+            else:
+                self.log.debug("KEF %s not reachable: %s", self.host, msg)
+            if self._failures >= self.FAILS_BEFORE_UNAVAILABLE:
+                self.hub.update(self.eid, available=False)
+            return
+        if self._failures:
+            self.log.info("KEF %s reachable again after %d failed polls", self.host, self._failures)
+            self._failures = 0
+
+    async def refresh(self):
+        self.src = decode_source(await self.client.get(REG_SOURCE))
+        vol = await self.client.get(REG_VOLUME)
+        self.volume, self.muted = vol % 128, vol >= 128
+        playing = None
+        if self.src["on"] and self.src["source"] in ("Wifi", "Bluetooth"):
+            playing = (await self.client.get(REG_CONTROL)) == 129
+        self._known = True
         self.hub.update(self.eid, available=True, on=self.src["on"],
                         source=self.src["source"], volume=self.volume,
                         muted=self.muted, playing=bool(playing))
@@ -175,6 +195,8 @@ class KefPlugin(Plugin):
     async def _write_source(self, source: str, on: bool):
         if source not in SOURCES:
             raise ValueError(f"unknown source {source}; use one of {list(SOURCES)}")
+        if not self._known:     # the register also holds standby time and orientation: don't overwrite
+            await self.refresh()
         await self.client.set(REG_SOURCE, encode_source(
             source, self.src["standby_index"], self.src["rl"], on))
         self.src.update(source=source, on=on)

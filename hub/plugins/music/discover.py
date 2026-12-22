@@ -23,6 +23,8 @@ log = logging.getLogger("hub.music.discover")
 
 DEEZER = "https://api.deezer.com"
 APPLE = "https://rss.marketingtools.apple.com/api/v2/it/music/most-played/{n}/{kind}.json"
+ITUNES = "https://itunes.apple.com/it/rss/topalbums/limit=100/genre={gid}/json"
+MAX_DISCOGRAPHY = 500
 CHART_TTL = 3 * 3600
 DETAIL_TTL = 24 * 3600
 PREVIEW_TTL = 600            # Deezer preview URLs are signed and expire after ~15 minutes
@@ -66,7 +68,8 @@ def map_album(a: dict) -> dict:
     art = a.get("artist") if isinstance(a.get("artist"), dict) else {}
     return {"id": str(a.get("id") or ""), "title": a.get("title") or "", "artist": art.get("name") or "",
             "artist_id": str(art.get("id") or ""), "cover": _pic(a, "cover_big", "cover_medium", "cover_xl"),
-            "year": _year(a.get("release_date")), "type": a.get("record_type") or "",
+            "year": _year(a.get("release_date")), "released": a.get("release_date") or "", "fans": a.get("fans"),
+            "type": a.get("record_type") or "",
             "explicit": bool(a.get("explicit_lyrics")), "owned": None}
 
 
@@ -96,6 +99,20 @@ def map_apple(a: dict) -> dict:
     return {"id": "", "apple": str(a.get("id") or ""), "title": a.get("name") or "", "artist": a.get("artistName") or "",
             "artist_id": "", "cover": art, "year": _year(a.get("releaseDate")), "released": a.get("releaseDate") or "",
             "type": "album", "explicit": "xplicit" in str(a.get("contentAdvisoryRating") or ""), "owned": None}
+
+
+def map_itunes(e: dict) -> dict:
+    """One entry of the older iTunes RSS (the per-genre album charts)."""
+    def label(k):
+        v = e.get(k)
+        return str(v.get("label") or "") if isinstance(v, dict) else ""
+    images = e.get("im:image") if isinstance(e.get("im:image"), list) else []
+    art = str(images[-1].get("label") or "") if images and isinstance(images[-1], dict) else ""
+    art = re.sub(r"/\d+x\d+(bb)?\.(jpg|png)$", r"/500x500bb.\2", art) if art.startswith("https://") else ""
+    released = label("im:releaseDate")[:10]
+    return {"id": "", "apple": str(((e.get("id") or {}).get("attributes") or {}).get("im:id") or ""),
+            "title": label("im:name"), "artist": label("im:artist"), "artist_id": "", "cover": art,
+            "year": _year(released), "released": released, "type": "album", "explicit": False, "owned": None}
 
 
 # -- library matching -------------------------------------------------------------------------------
@@ -231,6 +248,30 @@ class Discover:
                 it["owned"] = idx.match(it.get("artist", ""), it["title"])
         return items
 
+    async def apple_genre(self, gid: int) -> list[dict]:
+        """Apple's album chart of one genre or sub-genre in Italy."""
+        async def fetch():
+            d = await self._json(ITUNES.format(gid=int(gid)), retry=True)
+            res = (d.get("feed") or {}).get("entry") or []
+            res = [res] if isinstance(res, dict) else res
+            return [x for x in (map_itunes(e) for e in res if isinstance(e, dict)) if x["title"]]
+        return [dict(a) for a in await self.cached(f"itunes:{int(gid)}", CHART_TTL, fetch)]
+
+    async def artist_albums(self, aid: str) -> list[dict]:
+        """Every release Deezer lists for an artist (paged, up to MAX_DISCOGRAPHY), not yet deduplicated."""
+        aid = _check_id(aid)
+
+        async def fetch():
+            out, index = [], 0
+            while index < MAX_DISCOGRAPHY:
+                d = await self._dz(f"/artist/{aid}/albums", limit=100, index=index)
+                out += [map_album(x) for x in d.get("data") or [] if isinstance(x, dict) and x.get("id")]
+                index += 100
+                if not d.get("next"):
+                    break
+            return out
+        return [dict(a) for a in await self.cached(f"albums:{aid}", DETAIL_TTL, fetch)]
+
     # -- rails --------------------------------------------------------------------------------------
     async def _apple(self, kind: str = "albums", n: int = 25) -> list[dict]:
         async def fetch():
@@ -280,7 +321,7 @@ class Discover:
         async def fetch():
             d = await self._dz(f"/chart/{gid}/{kind}", limit=limit)
             return [mapper(x) for x in d.get("data") or [] if isinstance(x, dict) and x.get("id")]
-        items = await self.cached(f"chart:{gid}:{kind}", PREVIEW_TTL if kind == "tracks" else CHART_TTL, fetch)
+        items = await self.cached(f"chart:{gid}:{kind}" + ("" if limit == 24 else f":{limit}"), PREVIEW_TTL if kind == "tracks" else CHART_TTL, fetch)
         return [dict(i) for i in items]
 
     async def genres(self) -> list[dict]:
@@ -362,7 +403,7 @@ class Discover:
 
         main, top, albums, related = await asyncio.gather(
             base(), part(f"/artist/{aid}/top", map_track, PREVIEW_TTL, limit=10),
-            part(f"/artist/{aid}/albums", map_album, DETAIL_TTL, limit=100),
+            self.artist_albums(aid),
             part(f"/artist/{aid}/related", map_artist, DETAIL_TTL, limit=14), return_exceptions=True)
         if isinstance(main, Exception):
             raise main if isinstance(main, DiscoverError) else DiscoverError(_("The music service sent an unexpected answer"))

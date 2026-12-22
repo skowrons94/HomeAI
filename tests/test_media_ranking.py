@@ -142,6 +142,25 @@ def test_size_limits():
     assert out[0]["rejected"].startswith("too big")
 
 
+def test_numbers_in_titles_underscores_and_triple_episodes():
+    assert (parse("Blade.Runner.2049.2017.1080p").head, parse("Blade.Runner.2049.2017.1080p").year) == \
+        ("blade runner 2049", 2017)
+    assert parse("Wonder.Woman.1984.2020.1080p").year == 2020
+    p = parse("Show_Name_S01E02_720p")
+    assert (p.head, p.season, p.episode) == ("show name", 1, 2)
+    p = parse("Show.S01E01E02E03.1080p")
+    assert (p.episode, p.episode_end) == (1, 3)
+
+
+def test_extra_words_in_the_title_rank_last():
+    want = Want(titles=["Dune"], year=2021)
+    out = rank([rel("Dune.Drifter.2020.1080p.ITA", seeders=500),
+                rel("Dune.2021.1080p.WEB-DL.ENG"),
+                rel("Dune.Extended.Edition.2021.1080p.ENG")], want, Profile())
+    assert out[-1]["name"].startswith("Dune.Drifter") and out[-1]["loose_title"]
+    assert not out[0]["loose_title"] and not out[1]["loose_title"]
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in list(globals().items()):

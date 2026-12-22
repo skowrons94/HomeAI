@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 
 import aiohttp
@@ -55,6 +56,10 @@ class Transmission:
                     data = await r.json(content_type=None)
             except aiohttp.ClientConnectorError as err:
                 raise TransmissionError(_("Transmission not reachable at {url}", url=self.url)) from err
+            except asyncio.TimeoutError as err:  # str() of it is empty: say what happened
+                raise TransmissionError(_("Transmission did not answer in time ({method})", method=method)) from err
+            except (aiohttp.ClientError, ValueError) as err:
+                raise TransmissionError(f"Transmission ({method}): {str(err) or type(err).__name__}") from err
             if data.get("result") != "success":
                 raise TransmissionError(f"Transmission: {data.get('result')}")
             return data.get("arguments", {})
@@ -88,12 +93,16 @@ class Transmission:
             out.append(t)
         return out
 
-    async def only_file(self, hash_: str, file_idx: int, count: int) -> None:
-        """Download a single file of a pack (episode out of a season)."""
-        unwanted = [i for i in range(count) if i != file_idx]
-        if unwanted:
-            await self.call("torrent-set", ids=[hash_], **{"files-unwanted": unwanted,
-                                                          "files-wanted": [file_idx]})
+    async def only_file(self, hash_: str, file_idx: int | list | None, count: int) -> None:
+        """Download only these files of a pack (episodes out of a season); None = all of them."""
+        keep = range(count) if file_idx is None else ([file_idx] if isinstance(file_idx, int) else file_idx)
+        wanted = [i for i in keep if i < count]
+        if not wanted:
+            return
+        args = {"files-wanted": wanted}
+        if unwanted := [i for i in range(count) if i not in wanted]:
+            args["files-unwanted"] = unwanted
+        await self.call("torrent-set", ids=[hash_], **args)
 
     async def remove(self, hash_: str, delete_data=False) -> None:
         await self.call("torrent-remove", ids=[hash_], **{"delete-local-data": delete_data})

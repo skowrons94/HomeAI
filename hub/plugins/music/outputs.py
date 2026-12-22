@@ -84,6 +84,11 @@ class AirPlayOutput(Output):
             return k
         return None
 
+    def homepod(self):
+        """The running homepod plugin: it keeps the HomePod's remote-control channel open and knows its volume."""
+        hp = self.p.hub.plugins.get("homepod")
+        return hp if hp is not None and hasattr(hp, "volume_of") else None
+
     async def prepare(self) -> None:
         k = self.kef()
         if k is None:
@@ -123,6 +128,10 @@ class AirPlayOutput(Output):
                                           password=cred.get("password") or None, properties=src.properties))
         try:
             self.atv = await pyatv.connect(dev, loop)
+            hp = self.homepod()
+            current = hp.volume_of(self.id) if hp else None
+            if current is not None:       # nothing is sent yet: without it pyatv may start the stream at its own 33%
+                await self.atv.audio.set_volume(float(current))
         except Exception as err:
             text = str(err) or type(err).__name__
             if any(w in text.lower() for w in ("auth", "pair", "password")):
@@ -179,6 +188,9 @@ class AirPlayOutput(Output):
             except Exception as err:    # its control port can be closed while AirPlay still works
                 log.info("KEF volume via its protocol failed (%s): using AirPlay", err)
         temp = self.atv is None
+        hp = self.homepod() if temp else None
+        if hp and await hp.set_output_volume(self.id, value):
+            return            # with no stream open an AirPlay volume would only be remembered by pyatv, not sent
         atv = await self._connect()
         try:
             await atv.audio.set_volume(float(value))

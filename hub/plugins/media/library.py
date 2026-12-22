@@ -18,8 +18,8 @@ import time
 from pathlib import Path
 
 from ...i18n import _
-from .files import (DL_SUB_EXT, SUB_EXT, VIDEO_EXT, check_file, root_problem, delete_video_with_subs, hid,
-                    inside, siblings_of, size_of)
+from .files import (DL_SUB_EXT, NET_ERRNOS, VIDEO_EXT, check_file, root_problem, delete_video_with_subs, hid,
+                    inside, is_sample, siblings_of, size_of)
 from .ranking import ARTICLES, normalize, parse
 
 log = logging.getLogger("hub.media.library")
@@ -49,18 +49,23 @@ def key_variants(title: str) -> set[str]:
     return {o for o in out if o}
 
 
-def _videos(folder: str, depth: int = 2):
+def _videos(folder: str, depth: int = 2, strict: bool = False):
+    """``strict`` (scans): a dropping share raises instead of looking like an empty folder."""
     try:
         with os.scandir(folder) as it:
             for e in it:
                 if e.name.startswith((".", "@")):
                     continue
                 if e.is_dir(follow_symlinks=False) and depth > 0:
-                    yield from _videos(e.path, depth - 1)
-                elif Path(e.name).suffix.lower() in VIDEO_EXT and "sample" not in e.name.lower():
+                    if e.name.lower() not in ("sample", "samples"):
+                        yield from _videos(e.path, depth - 1, strict)
+                elif Path(e.name).suffix.lower() in VIDEO_EXT:
                     st = e.stat()
-                    yield e.path, st.st_size, st.st_mtime
+                    if not is_sample(e.name, st.st_size):
+                        yield e.path, st.st_size, st.st_mtime
     except OSError as err:
+        if strict and err.errno in NET_ERRNOS:
+            raise
         log.debug("can't read %s: %s", folder, err)
 
 
@@ -73,7 +78,7 @@ def scan_movies(root: str) -> list[dict]:
             if e.name.startswith((".", "@", "#")):
                 continue
             if e.is_dir():
-                vids = sorted(_videos(e.path), key=lambda v: -v[1])
+                vids = sorted(_videos(e.path, strict=True), key=lambda v: -v[1])
                 if not vids:
                     continue
                 path, size, mtime = vids[0]
@@ -106,7 +111,7 @@ def scan_series(root: str) -> tuple[list[dict], list[dict]]:
             title = m.group("title").strip() if m else e.name.strip()
             year = int(m.group("year")) if m else None
             eps, total, newest = {}, 0, 0.0
-            for path, size, mtime in _videos(e.path, depth=3):
+            for path, size, mtime in _videos(e.path, depth=3, strict=True):
                 p = parse(Path(path).name)
                 season, ep = p.season, p.episode
                 if season is None:
@@ -139,6 +144,8 @@ class Library:
                 pass
         self.last_scan = self.store.get("media.library.last_scan", 0)
         self.scanning = False
+        self._scan_lock = asyncio.Lock()
+        self._scan_asked = self._scan_served = 0
         self.problem: str | None = None  # why the last scan was skipped
         self._load()
 
@@ -147,10 +154,10 @@ class Library:
         for m in self.store.query("SELECT * FROM media_lib_movies"):
             for k in key_variants(m["title"]):
                 self.movies.setdefault(k, []).append(m)
-        self.shows: dict[str, dict] = {}
+        self.shows: dict[str, list[dict]] = {}
         for s in self.store.query("SELECT * FROM media_lib_shows"):
             for k in key_variants(s["title"]):
-                self.shows[k] = s
+                self.shows.setdefault(k, []).append(s)
 
     def _write_index(self, movies: list, shows: list, eps: list) -> None:
         """Rewrite the index in one transaction (runs in a thread: ~1000 rows block the loop on a Pi)."""
@@ -183,8 +190,19 @@ class Library:
                 raise
 
     async def scan(self) -> dict:
-        if self.scanning:
-            return self.stats()
+        """Index the library. A call made while a scan runs waits and scans again (that one may
+        already be past the file just imported); several waiting calls share one scan."""
+        self._scan_asked += 1
+        mine = self._scan_asked
+        async with self._scan_lock:
+            if self._scan_served >= mine:
+                return self.stats()
+            serving = self._scan_asked
+            stats = await self._scan_once()
+            self._scan_served = serving
+            return stats
+
+    async def _scan_once(self) -> dict:
         self.scanning = True
         t0 = time.time()
         try:
@@ -222,11 +240,14 @@ class Library:
                         return m
         return None
 
-    def find_show(self, titles: list[str]) -> dict | None:
+    def find_show(self, titles: list[str], year: int | None = None) -> dict | None:
+        """With ``year``, a same-titled show of another year (a remake) is not a match."""
         for t in titles:
             for k in key_variants(t or ""):
-                if k in self.shows:
-                    return self.shows[k]
+                found = [s for s in self.shows.get(k, [])
+                         if year is None or s["year"] is None or abs(s["year"] - year) <= 1]
+                if found:
+                    return next((s for s in found if s["year"] == year), found[-1])
         return None
 
     def episodes(self, show: dict | None) -> set[tuple[int, int]]:
@@ -249,7 +270,7 @@ class Library:
             m = self.find_movie(titles, item.get("year"))
             item["in_library"] = bool(m)
         else:
-            s = self.find_show(titles)
+            s = self.find_show(titles, item.get("year"))
             item["in_library"] = bool(s)
             item["library_episodes"] = s["episodes"] if s else 0
         return item

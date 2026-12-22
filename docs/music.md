@@ -12,7 +12,37 @@ user = "…"
 password = "…"
 ```
 
-Everything is editable in the app (Music → gear). Page: **Library | Discover | Downloads** and a mini-player bar.
+Everything is editable in the app (Music → gear). Page: a search box, **Library | Discover | Downloads** and a
+mini-player bar.
+
+## Exploring (`explore.py`, `web/pages/music_feed.js`)
+**One search box** asks Navidrome (`search3`) and Deezer together: artists, albums and songs, yours first, the
+ones you own marked online too; MusicBrainz stands in for artists and albums when Deezer is down.
+
+**Endless lists.** Every list is a feed, `GET /api/p/music/explore/feed/{name}?cursor=` →
+`{kind, items, next, errors}`; `next: null` is the real end, items carry `key` for deduplication. The page loads
+the next one as you come near the end, keeps what it loaded for 10 minutes (Back returns to the same place) and
+offers "Load more" after six pages that add nothing.
+
+| feed | what | continues with |
+|---|---|---|
+| `albums` `artists` `tracks` `?genre=` | Deezer charts | the other genre charts; in a genre, its artists' albums, related artists, top songs |
+| `top_it` | Apple Italy, 100 albums | ends there |
+| `new` | releases of the last 90 days | Apple's Italian chart of each genre |
+| `mine` | recent releases of your artists | the next artists |
+| `foryou` | "Because you listen to X" / "Because you have X" | the next seed |
+| `similar` | related artists you do not have | then the related of those |
+| `missing` | studio albums missing from artists you own | the next artists |
+| `years?tag=&from=&to=` | MusicBrainz albums by sub-genre, decade, year | fewer and fewer pressings (≥25, 12, 6, 3) |
+
+Seeds are the artists of your listen history, then the rest of the library. Deezer's artist chart ignores the
+genre (it answers with the country's overall chart), so a genre's artists come from its album and song charts.
+MusicBrainz has no popularity: the number of pressings (`releases:`) stands in for it.
+`explore/library?from=&to=&offset=` (byYear) and `explore/random` serve the Library tab (decades, random album).
+
+**Addresses**: `#/music/library|discover|downloads`, `#/music/search/<q>/<all|artists|albums|songs>`,
+`#/music/explore/<new|foryou|similar|missing|years/<tag>/<1970s|1975>|genre/<id>|top_it|albums|artists|tracks>`,
+and `#/music/output/<id, name or address>`, which selects where to play (for links from Home).
 
 ## Library
 `getAlbumList2`, `getArtists`, `getArtist`, `getAlbum`, `search3`, `getCoverArt`, `stream`, `startScan` with token auth
@@ -21,13 +51,14 @@ audio from `GET /api/p/music/stream/{id}?suffix=` (the hub proxies Navidrome, Ra
 are transcoded to mp3 320).
 
 ## Discover (charts, new releases, Deezer, Apple Music)
-The default view of the Discover tab: rails "Top in Italia" and "Nuove uscite" (Apple Music RSS, Italy), "Album / Artisti /
+Below the ways to explore, the Discover tab has rails "Top in Italia" and "Nuove uscite" (Apple Music RSS, Italy), "Album / Artisti /
 Brani del momento" (Deezer charts) and a genre chip row (Deezer `/chart/<genre>`). Album and artist sheets (Deezer, no API
 key) show the tracklist with **30 s previews**, label, genres, related artists, and mark what Navidrome already has
 (`hub/plugins/music/discover.py`; in-memory cache: charts 3 h, details 24 h, preview-bearing data 10 min because the signed
 preview URLs expire; a failing source is reported per rail and stale data is served when possible).
 `GET /api/p/music/discover?rails=a,b`, `discover/genres`, `discover/genre/{id}`, `discover/album/{id}`,
-`discover/artist/{id}`, `discover/search?q=`, `discover/resolve?artist=&title=`.
+`discover/artist/{id}`, `discover/search?q=`, `discover/resolve?artist=&title=`. (The page now reads its rails,
+search and genre pages from `explore/…`.)
 
 ## Discover search (MusicBrainz + Cover Art Archive)
 Artist/album search, discography (studio albums first), tracklist of a release, covers from coverartarchive.org.

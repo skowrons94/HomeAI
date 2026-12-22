@@ -35,7 +35,7 @@ from ...i18n import _
 from ...settings import get_path
 from . import albumedit
 from . import find as findmod
-from . import dlna
+from . import dlna, explore
 from . import libfiles, listens
 from . import outputs as outmod
 from .discover import Discover
@@ -287,19 +287,28 @@ class MusicPlugin(Plugin):
         if pl is None:
             out = dlna.DlnaOutput(self, desc) if desc.get("dlna") else outmod.AirPlayOutput(self, desc)
             pl = self.players[desc["id"]] = Player(out, self.fetch, self.spawn, self._player_changed, self._player_listen)
+            homepod = self.hub.plugins.get("homepod")
+            if homepod is not None and hasattr(homepod, "volume_of"):
+                pl.volume = pl._applied_volume = homepod.volume_of(desc["id"])
         return pl
 
+    @staticmethod
+    def player_state(pl: Player) -> dict:
+        """What a media_player entity shows for this player."""
+        tr = pl.track or {}
+        return {"state": pl.state, "title": tr.get("title", ""), "artist": tr.get("artist", ""), "album": tr.get("album", ""),
+                "artwork": f"/api/p/music/cover/{tr['cover']}?size=300&v=2" if tr.get("cover") else "",
+                "position": round(pl.position(), 1), "duration": tr.get("duration") or 0, "position_at": time.time()}
+
     def _player_changed(self, pl: Player) -> None:
+        homepod = self.hub.plugins.get("homepod")
+        if homepod is not None and hasattr(homepod, "music_changed"):
+            homepod.music_changed(pl.output.id)       # its tile shows what we play there
         if pl.state != "idle" or self.active in (None, pl.output.id):
             self.active = pl.output.id
         if self.active != pl.output.id:
             return
-        tr = pl.track or {}
-        self.hub.update(self.eid, state=pl.state,
-                        title=tr.get("title", ""), artist=tr.get("artist", ""), album=tr.get("album", ""),
-                        artwork=f"/api/p/music/cover/{tr['cover']}?size=300&v=2" if tr.get("cover") else "",
-                        position=round(pl.position(), 1), duration=tr.get("duration") or 0,
-                        position_at=time.time(), output=pl.output.name, volume=pl.volume)
+        self.hub.update(self.eid, output=pl.output.name, volume=pl.volume, **self.player_state(pl))
 
     def _player_listen(self, pl: Player, track: dict, seconds: float) -> None:
         if listens.counts(seconds, track.get("duration") or 0):
@@ -413,7 +422,8 @@ class MusicPlugin(Plugin):
                 p("/listens", self.r_listen), g("/listens/recent", self.r_recent), g("/listens/top", self.r_top),
                 g("/listens/stats", self.r_listen_stats),
                 g("/player", self.r_player), p("/player/play", self.r_play), p("/player/{action}", self.r_control),
-                p("/test", self.r_test), p("/rescan", self.r_rescan), g("/scan", self.r_scan)]
+                p("/test", self.r_test), p("/rescan", self.r_rescan), g("/scan", self.r_scan),
+                *explore.routes(self)]
 
     @staticmethod
     async def _body(request) -> dict:

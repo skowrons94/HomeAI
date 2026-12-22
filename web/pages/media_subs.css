@@ -1,0 +1,20 @@
+/* the subtitles sheet: the card on top and the folded tools (rows and adapter are in media.css) */
+.ms-card { display: flex; flex-direction: column; gap: 12px; padding: 14px; background: var(--surface-2); border-radius: var(--radius-sm); }
+.ms-card.ok { background: color-mix(in srgb, var(--ok) 12%, var(--surface)); }
+.ms-card > button { justify-content: center; }
+.ms-card > button:not(.primary) { background: var(--surface); }
+.ms-head { display: flex; align-items: center; gap: 12px; }
+.ms-grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ms-mark { flex: none; display: grid; place-items: center; color: var(--ok); }
+.ms-secs { font-variant-numeric: tabular-nums; white-space: nowrap; align-self: flex-start; }
+.ms-card .progress { background: var(--surface); }
+.ms-option { display: flex; align-items: center; gap: 12px; width: 100%; height: auto; text-align: left; white-space: normal; padding: 10px 12px; background: var(--surface); border-radius: var(--radius-sm); font-weight: 400; }
+.ms-option .ms-grow { display: flex; flex-direction: column; gap: 2px; }
+.ms-rel { font-weight: 600; font-size: 14px; }
+.ms-use { flex: none; font-weight: 600; color: var(--accent); }
+.ms-fold { border-top: 1px solid var(--line, var(--surface-2)); }
+.ms-fold > summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; gap: 8px; font-weight: 600; list-style: none; }
+.ms-fold > summary::-webkit-details-marker { display: none; }
+.ms-fold > summary::after { content: "›"; margin-left: auto; color: var(--muted); font-size: 20px; transition: transform .15s; }
+.ms-fold[open] > summary::after { transform: rotate(90deg); }
+.ms-foldin { padding-bottom: 10px; }

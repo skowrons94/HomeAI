@@ -148,6 +148,11 @@ class Watcher:
         if item["in_library"]:
             self._status(row["key"], "in_library", _("In your library"))
             return
+        # imported but not found in the index (post_process "none", an unusual folder name): without
+        # this, auto-download fetches the same film again at every check
+        if p.downloads.imported_for(row["key"]):
+            self._status(row["key"], "in_library", _("In your library"))
+            return
         if p.downloads.active_for(row["key"]):
             self._status(row["key"], "downloading", _("Downloading"))
             return
@@ -198,7 +203,8 @@ class Watcher:
         lang = _("🇬🇧 English") if english or best["language"] != "it" else _("🇮🇹 Italian")
         body = _("{lang} · {quality} · {gb} GB · {n} seeders", lang=lang, quality=best["quality"],
                  gb=f"{best['size'] / 1e9:.1f}", n=best["seeders"])
-        if row["auto_download"]:
+        # a title that only resembles the wanted one is offered, never downloaded by itself
+        if row["auto_download"] and not best.get("loose_title"):
             await self.plugin.downloads.add(item, best, season, episode)
             await self._notify_once(row, f"dl:{best['hash']}", _("Downloading {what}", what=what), body)
             self._status(row["key"], "downloading", _("Downloading {what}", what=what))
@@ -210,9 +216,11 @@ class Watcher:
     async def _check_series(self, row):
         p = self.plugin
         item = await p.metadata.details("series", row["id"])
-        show = p.library.find_show(item.get("titles") or [item["title"]])
+        show = p.library.find_show(item.get("titles") or [item["title"]], item.get("year"))
         have = p.library.episodes(show)
         busy = {(d["season"], d["episode"]) for d in p.downloads.active_for(row["key"])}
+        if p.downloads.post_process == "none":  # never appears in the library
+            busy |= {(d["season"], d["episode"]) for d in p.downloads.imported_for(row["key"])}
         busy_seasons = {s for s, e in busy if e is None}
         today = date.today().isoformat()
         start = int(row["data"].get("monitor_from", 1))
