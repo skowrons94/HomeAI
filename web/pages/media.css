@@ -230,3 +230,8 @@ a.chip.g, a.chip.g:hover { text-decoration: none; }
 .m-bio { margin: 0; line-height: 1.5; cursor: pointer; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .m-bio.open { display: block; }
 .poster .y { max-width: 100%; }
+
+.m-moredl { width: 100%; margin-top: 10px; min-height: 44px; }
+.m-h3 { margin-top: 18px; }
+@media (max-width: 460px) { .tabs button { padding: 0 11px; } }
+@media (max-width: 460px) { .m-gctl > .seg { flex: 1 1 100%; } .m-gctl > .seg button { flex: 1; } .m-gctl > select.m-year { flex: 1 1 0; min-width: 0; } }

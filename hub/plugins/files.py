@@ -146,6 +146,7 @@ class Pool:
         try:
             done, _pending = await asyncio.wait({job["fut"]}, timeout=timeout)
             if not done:
+                job["fut"].add_done_callback(lambda f: f.cancelled() or f.exception())   # answered too late: nobody asks
                 raise Offline()
             return job["fut"].result()
         finally:

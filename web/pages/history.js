@@ -7,7 +7,12 @@ const MAX_SEL = 4;
 const RANGES = { "24h": 24, "7d": 168, "30d": 720, "1y": 8760 };
 const keyLabel = (k) => ({ temperature: t("Temperature"), humidity: t("Humidity"), battery: t("Battery"), usage: t("Usage"),
                            load: t("Load"), used: t("Used"), free: t("Free"), download: t("Download"), upload: t("Upload"),
-                           signal: t("Signal"), quality: t("Link quality"), latency: t("Latency") }[k]);
+                           signal: t("Signal"), quality: t("Link quality"), latency: t("Latency"),
+                           current_temperature: t("Measured"), target_temperature: t("Target"),
+                           comfort_temperature: t("Comfort"), economy_temperature: t("Economy"),
+                           heating_kwh_today: t("Heating today"), dhw_kwh_today: t("Hot water today"),
+                           heating_hours_today: t("Heat requested today"), burner_hours_today: t("Burner on today"),
+                           outdoor_temp: t("Outdoor temperature") }[k]);
 const pretty = (k) => keyLabel(k) || k.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 const sid = (s) => `${s.entity}:${s.key}`;
 

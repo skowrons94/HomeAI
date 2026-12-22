@@ -476,5 +476,6 @@
   "With {name}": "Con {name}",
   "Writer": "Sceneggiatura",
   "Written": "Sceneggiatura",
-  "{decade}s": "Anni {decade}"
+  "{decade}s": "Anni {decade}",
+  "Show all ({n})": "Mostra tutti ({n})"
 }

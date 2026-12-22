@@ -169,10 +169,10 @@ function restartHub(btn) {
 
 function statusChip(p) {
   const st = p.status || {};
-  if (!p.enabled) return h("span.chip", t("off"));
+  if (!p.enabled) return null;
   if (p.error) return h("span.chip.bad", t("error"));
   if (st.setup && !st.configured) return h("span.chip.warn", t("needs setup"));
-  return p.running ? h("span.chip.ok", t("running")) : h("span.chip.warn", t("starting"));
+  return p.running ? null : h("span.chip.warn", t("starting"));   // running: the switch says it
 }
 
 export default {

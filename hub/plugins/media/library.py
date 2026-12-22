@@ -203,15 +203,19 @@ class Library:
             self._scan_served = serving
             return stats
 
+    def _problems(self) -> list[str]:
+        return [p for d in (self.movies_dir, self.series_dir) if d and (p := root_problem(d, self.store, write=False))]
+
+    def reachable(self) -> bool:
+        return not self._problems()
+
     async def _scan_once(self) -> dict:
         self.scanning = True
         t0 = time.time()
         try:
             # a dropped NAS share leaves an empty mount point behind: keep the previous
             # index rather than wiping it (and the series folders imports are matched to)
-            problems = await asyncio.to_thread(
-                lambda: [p for d in (self.movies_dir, self.series_dir) if d
-                         and (p := root_problem(d, self.store, write=False))])
+            problems = await asyncio.to_thread(self._problems)
             self.problem = problems[0] if problems else None
             if problems or not (self.movies_dir or self.series_dir):
                 log.warning("library scan skipped: %s", self.problem or "no library folders set")

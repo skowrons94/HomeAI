@@ -291,7 +291,7 @@ def test_plugin_and_routes():
         # a cloud failure keeps the last data and carries a note
         p.heat.error, p.heat.error_ts = "boom", 1.0
         assert json.loads(asyncio.run(p.r_today(Req())).text)["error"] == "boom"
-        assert p.routes()[0].path == "/today" and len(p.routes()) == 7
+        assert p.routes()[0].path == "/today" and len(p.routes()) == 9
         # the setpoint shown is ZoneDesiredTemp (program level or a change at the thermostat),
         # not the comfort level: on the real boiler they were 18.0 vs 19.5 in the economy slot
         st = hub.entities["ariston.zone1"].state

@@ -119,7 +119,7 @@ export default {
           return [head(room, room === SYS ? t("System") : t(room), h("span.muted.small", `${rooms.get(room).length}`)),
                   !(editing && hidden.has(room)) && grid(room)];
         }).flat(),
-        !visible.length && h("div.empty", t("No devices yet. Enable plugins in config.toml — see Settings.")),
+        !visible.length && h("div.empty", t("No devices yet: turn on what you have in Settings.")),
         editing && hiddenList(),
       ].flat().filter(Boolean));
       summary.replaceChildren(...summaryChips());
@@ -155,7 +155,7 @@ export default {
         };
         return decorate(el, e, { earlier: i > 0 && swap(arr[i - 1]), later: i < arr.length - 1 && swap(arr[i + 1]) });
       });
-      const lights = by("light"), on = lights.filter((l) => l.state.on);
+      const lights = by("light"), on = lights.filter((l) => l.available && l.state.on);
       const blocks = {
         glance: [glanceCard(ents), startHint(ents)],
         notes: hasPlugin("notes") ? notesBlock(notes) : null,
@@ -254,7 +254,7 @@ function summaryChips() {
   const room = (e) => e.kind === "sensor" && !e.attrs.group && !e.attrs.hidden;
   const temps = ents.filter((e) => room(e) && typeof e.state.temperature === "number");
   const hums = ents.filter((e) => room(e) && typeof e.state.humidity === "number");
-  const lightsOn = ents.filter((e) => e.kind === "light" && e.state.on).length;
+  const lightsOn = ents.filter((e) => e.kind === "light" && e.available && e.state.on).length;
   const heating = ents.find((e) => e.kind === "climate");
   const avg = (a, k) => a.reduce((s, e) => s + e.state[k], 0) / a.length;
   return [
@@ -279,7 +279,6 @@ const avg = (a, k) => a.reduce((s, e) => s + e.state[k], 0) / a.length;
 function houseStatus() {
   const ents = [...store.entities.values()];
   const sys = (pred) => ents.find((e) => e.plugin === "system" && pred(e));
-  if (store.attention) return { level: "warn", text: t("{n} to fix", { n: store.attention }), go: "#/settings" };
   if (sys((e) => e.state.online === false)) return { level: "bad", text: t("No internet"), go: "#/history" };
   if (sys((e) => e.state.total && e.state.free !== undefined && e.state.free / e.state.total < 0.05))
     return { level: "warn", text: t("Disk almost full"), go: "#/history" };
@@ -295,7 +294,8 @@ function glanceCard(ents) {
       icon("thermo"), h("b", `${fmt.num(avg(temps, "temperature"), 1)}°`),
       hums.length > 0 && h("span.muted", icon("drop"), `${Math.round(avg(hums, "humidity"))}%`)),
     temps.length > 0 && h("div.spacer"),
-    h(`button.g-status.${st.level}`, { onclick: () => st.go && go(st.go) }, h("span.dot"), st.text));
+    // the banner above already says what needs fixing
+    !(store.attention && st.level === "ok") && h(`button.g-status.${st.level}`, { onclick: () => st.go && go(st.go) }, h("span.dot"), st.text));
 }
 
 /** A house without any controllable device yet (a friend's fresh install): say where to start. */
@@ -360,11 +360,11 @@ function climateRow(e) {
 
 /** Tap = on/off, hold = brightness and colour. */
 function lightChip(e) {
-  const st = e.state, color = st.on && lampColor(st);
-  const el = h(`button.lchip${st.on ? ".lit" : ""}${e.available ? "" : ".unavailable"}`,
+  const st = e.state, color = st.on && e.available && lampColor(st);
+  const el = h(`button.lchip${st.on && e.available ? ".lit" : ""}${e.available ? "" : ".unavailable"}`,
     h("span.ldot", { style: color ? { background: color } : null }),
     h("span.l-txt", h("span.ellipsis", e.name),
-      h("small.ellipsis", [st.on ? (st.brightness !== undefined ? `${st.brightness}%` : t("On")) : t("Off"),
+      h("small.ellipsis", [!e.available ? t("Not reachable") : st.on ? (st.brightness !== undefined ? `${st.brightness}%` : t("On")) : t("Off"),
                            e.room !== e.name && e.room].filter(Boolean).join(" · "))));
   el.setAttribute("aria-pressed", st.on ? "true" : "false");
   el.setAttribute("aria-label", `${e.name}: ${st.on ? t("On") : t("Off")}`);
@@ -402,7 +402,7 @@ function playingOne(e) {
   const pos = st.duration ? Math.min(100, (st.position || 0) / st.duration * 100) : null;
   return h("div.card.playing",
     st.artwork ? h("img.art", { src: st.artwork, alt: "" }) : h("div.art", icon(deviceIcon(e))),
-    h("div.p-txt", h("b.ellipsis", st.title || st.source || e.name),
+    h("div.p-txt", h("b.ellipsis", st.title || sourceName(st.source) || e.name),
       h("div.small.muted.ellipsis", [st.artist || st.app, st.output || e.name].filter(Boolean).join(" · ")),
       pos !== null && h("div.progress", h("div", { style: { width: `${pos}%` } }))),
     transport(e, playing));

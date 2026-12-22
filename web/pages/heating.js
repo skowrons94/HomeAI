@@ -2,6 +2,7 @@
 // Data: /api/p/ariston/{today,usage,sessions,summary}. Gas figures come from the boiler's own daily
 // counters (about an hour late), on/off times from the hub's polling (about 2 minutes).
 import { api, h, icon, store, bus, ensureCss, fmt, t, locale, errorCard, sheet, act, toast, callEntity, debounce } from "../app.js";
+import { editDay, hhmm } from "./heating_program.js";
 
 const C_HEAT = "#ff7a45", C_DHW = "#33a4d8", C_OUT = "#30b85a", C_OTHER = "#9a9aa5";
 const num = (v, d = 1) => (v === null || v === undefined ? "–" : fmt.num(v, d));
@@ -90,7 +91,6 @@ export default {
       const st = e?.state || {};
       const a = e?.attrs || { min: zp.min ?? 10, max: zp.max ?? 30, step: zp.step ?? 0.5 };
       const levels = { comfort: st.comfort_temperature ?? zp.levels[1], economy: st.economy_temperature ?? zp.levels[0] };
-      const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
       const nowD = new Date(), nowDay = nowD.getDay(), nowMin = nowD.getHours() * 60 + nowD.getMinutes();
 
       const stepper = (level, label) => {
@@ -120,10 +120,12 @@ export default {
             title: `${hhmm(sl.from)}–${hhmm(end)} · ${lvl === "comfort" ? t("Comfort") : t("Economy")} ${fmt.temp(levels[lvl])} °C` });
         });
         const comfortSpans = slices.map((sl, i) => sl.level === 1 ? `${hhmm(sl.from)}–${hhmm(i + 1 < slices.length ? slices[i + 1].from : 1440)}` : null).filter(Boolean);
-        return h(`div.heat-prow${d === nowDay ? ".today" : ""}`,
+        const edit = zp.editable && e?.available;
+        return h(`${edit ? "button.edit" : "div"}.heat-prow${d === nowDay ? ".today" : ""}`,
+          edit ? { "aria-label": `${fmt.weekday(d, true)}: ${t("change the hours")}`, onclick: () => editDay(zp, d, (p) => { program = p; drawProgram(); }) } : {},
           h("span.heat-pday", fmt.weekday(d)),
           h("div.heat-pbar", segs, d === nowDay ? h("b.heat-nowmark", { style: { left: `${nowMin / 14.4}%` } }) : null),
-          h("span.heat-pspans.muted", comfortSpans.join(", ") || t("economy all day")));
+          h("span.heat-pspans.muted", comfortSpans.join(", ") || t("economy all day")), edit ? icon("edit") : null);
       });
 
       const modeTxt = zp.mode === "auto"
@@ -139,11 +141,30 @@ export default {
       return h("div.card.heat-prog",
         h("div.heat-prog-head", h("div.stack", h("b", program.zones.length > 1 ? zp.name : t("Weekly program")),
           h("span.muted.small", modeTxt)), h("div.spacer"), seg),
+        levels.economy > levels.comfort ? h("div.heat-note", icon("alert"), h("div.stack", { style: { gap: "8px" } },
+          h("div", t("Economy ({e} °C) is warmer than Comfort ({c} °C): the house is heated more outside the orange hours, for example at night.",
+            { e: fmt.temp(levels.economy), c: fmt.temp(levels.comfort) })),
+          h("button.small", { disabled: !e?.available, onclick: (ev) => act(async () => {
+            const { comfort, economy } = levels;
+            await callEntity(zp.entity, "set_comfort", { value: economy });
+            await callEntity(zp.entity, "set_economy", { value: comfort });
+            toast(t("Comfort {c} °C, Economy {e} °C", { c: fmt.temp(economy), e: fmt.temp(comfort) }));
+            drawProgram();
+          }, ev.currentTarget) }, t("Swap the two temperatures")))) : null,
         h("div.heat-levels", stepper("comfort", t("Comfort")), stepper("economy", t("Economy"))),
         h("div.heat-pweek", rows,
           h("div.heat-pticks", h("span"), h("div", [0, 6, 12, 18, 24].map((x) =>
             h("span", { style: { left: `${x / 24 * 100}%` } }, String(x).padStart(2, "0")))))),
-        h("div.muted.small.heat-pnote", t("The times of the program are changed in the Ariston NET app; here you set the two temperatures it uses.")));
+        h("div.heat-pfoot",
+          h("div.muted.small.heat-pnote.spacer", { style: { textAlign: "left" } },
+            zp.editable ? t("Tap a day to change its hours. Casa and the Ariston app edit the same program: the last change counts.")
+              : t("The times of this program can only be changed in the Ariston app."),
+            zp.changed?.ts ? h("div", (zp.changed.by === "casa" ? t("Hours last changed here, {when}.", { when: fmt.ago(zp.changed.ts) })
+              : t("Hours last changed in the Ariston app, noticed {when}.", { when: fmt.ago(zp.changed.ts) }))) : null,
+            zp.pilot ? h("div", t("This program was made by Ariston's Pilot function, which may change it again.")) : null),
+          zp.undo && zp.changed?.by === "casa" ? h("button.small", { onclick: (ev) => act(async () => {
+            program = await api("/api/p/ariston/program/undo", { body: { zone: zp.zone } }); drawProgram(); toast(t("Previous hours restored"));
+          }, ev.currentTarget) }, t("Undo")) : null));
     }
 
     function drawAll() { drawNote(); drawNow(); if (Date.now() - progTouched > 4000) drawProgram(); drawTips(); drawToday(); drawChart(); drawTotals(); drawLog(); }
@@ -364,7 +385,7 @@ export default {
     window.addEventListener("resize", onResize);
 
     const stop = () => { clearInterval(timer); off(); window.removeEventListener("resize", onResize); };
-    loadProgram();
+    loadProgram(true);      // opened: read what the Ariston app may have changed
     try { await load(); } catch (e) { stop(); throw e; }
     return stop;
   },

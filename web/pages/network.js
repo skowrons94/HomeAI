@@ -1,5 +1,5 @@
 // Network: everything the hub sees on the LAN (mDNS + ARP), from the network plugin.
-import { api, h, icon, bus, fmt, debounce, t, act, go, store, hasPlugin, refreshState, toast } from "../app.js";
+import { api, errorCard, h, icon, bus, fmt, debounce, t, act, go, store, hasPlugin, refreshState, toast } from "../app.js";
 
 const KIND_ICON = { apple_tv: "appletv", homepod: "speaker", speaker: "speaker", tv: "tv", nas: "nas",
                     computer: "appletv", hub: "homekit", homekit: "homekit", phone: "remote",
@@ -18,8 +18,10 @@ export default {
       list);
 
     async function load() {
-      try { devices = await api("/api/p/network/devices"); draw(); }
-      catch (e) { list.replaceChildren(h("div.empty", t("The network plugin isn't enabled in config.toml ([plugins.network])."))); }
+      if (!hasPlugin("network")) { list.replaceChildren(h("div.empty", t("Network discovery is off: turn on Network in Settings."))); return; }
+      try { devices = await api("/api/p/network/devices"); }
+      catch (e) { list.replaceChildren(errorCard(e.message, { title: t("Couldn't load the devices"), retry: load })); return; }
+      draw();
     }
 
     function draw() {
@@ -60,7 +62,7 @@ export default {
           }
         }, ev.currentTarget) }, icon("plus"), t("Add"));
       }
-      const pod = d.kind === "homepod" && [...store.entities.values()].find((e) => e.plugin === "homepod" && e.attrs.address === d.ip);
+      const pod = d.kind === "homepod" ? [...store.entities.values()].find((e) => e.plugin === "homepod" && e.attrs.address === d.ip) : null;
       if (pod?.state.problem === "access" || pod?.state.problem === "password")
         return h("button.small", { onclick: async () => (await import(`./settings.js?v=${window.CASA_V}`)).pluginSheet("homepod", load) },
           icon("alert"), t("No access"));

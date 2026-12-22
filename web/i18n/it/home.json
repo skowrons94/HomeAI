@@ -174,5 +174,14 @@
   "{n} pers.": "{n} pers.",
   "To watch": "Da vedere",
   "Coming in": "In arrivo",
-  "Recipe book": "Ricettario"
+  "Recipe book": "Ricettario",
+  "Network discovery is off: turn on Network in Settings.": "La ricerca dei dispositivi è spenta: attiva Rete nelle Impostazioni.",
+  "Couldn't load the devices": "Non riesco a caricare i dispositivi",
+  "No devices yet: turn on what you have in Settings.": "Ancora nessun dispositivo: attiva quello che hai nelle Impostazioni.",
+  "Measured": "Misurata",
+  "Heating today": "Riscaldamento oggi",
+  "Hot water today": "Acqua calda oggi",
+  "Heat requested today": "Calore richiesto oggi",
+  "Burner on today": "Bruciatore acceso oggi",
+  "{n} not reachable": "{n} non raggiungibili"
 }

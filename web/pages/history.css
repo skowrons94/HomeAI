@@ -35,3 +35,4 @@
 .hist-chip span { color: var(--muted); }
 .hist-chip.active { background: color-mix(in srgb, var(--c) 18%, transparent); border-color: var(--c); }
 .hist-chip.active span { color: var(--text); }
+@media (max-width: 460px) { .hist-range .seg { display: flex; width: 100%; } .hist-range .seg button { flex: 1 1 auto; padding: 6px 7px; white-space: nowrap; } }

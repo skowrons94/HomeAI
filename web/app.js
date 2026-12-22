@@ -253,7 +253,7 @@ export const fmt = {
     if (!n && n !== 0) return "";
     const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
     while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-    return `${n.toFixed(n < 10 && i ? 1 : 0)} ${u[i]}`;
+    return `${n.toLocaleString(locale(), { maximumFractionDigits: n < 10 && i ? 1 : 0 })} ${u[i]}`;
   },
   ago(ts) {
     if (!ts) return t("never");
@@ -358,7 +358,9 @@ function updateNav() {
 }
 
 function updateBadge() {
-  document.querySelectorAll("[data-unread]").forEach((el) => el.classList.toggle("hidden", !store.unread));
+  // one mark per tab: the number of things to fix wins over the "new alerts" dot
+  document.querySelectorAll("[data-unread]").forEach((el) =>
+    el.classList.toggle("hidden", !store.unread || (store.attention > 0 && !!el.parentElement.querySelector("[data-attn]"))));
   const hasErr = (store.attentionItems || []).some((i) => i.level === "error");
   document.querySelectorAll("[data-attn]").forEach((el) => {
     el.classList.toggle("hidden", !store.attention);

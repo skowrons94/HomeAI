@@ -317,13 +317,13 @@ export function scanCard() {
       c.not_found ? t("{n} not found", { n: c.not_found }) : null,
     ].filter(Boolean);
     fill(box, h("div.row.wrap", { style: { gap: "10px" } },
-      h("div.stack", { style: { gap: "2px", flex: 1, minWidth: "200px" } },
+      h("div.stack", { style: { gap: "2px", flex: "1 1 260px" } },
         h("div", h("b", t("Subtitles")), ": ", parts.join(" · ")),
         h("div.small.muted", s.current ? t("Working on {name}", { name: s.current })
           : `${t("Today: {n} of {max}", { n: s.done_today, max: s.per_day || "∞" })}${s.reason ? ` · ${REASON[s.reason] || s.reason}` : ""}`)),
       h("button.small", { onclick: (e) => act(async () => { await P("subtitles/scan", { body: { paused: !s.paused } }); await paint(); }, e.currentTarget) },
         icon(s.paused ? "play" : "pause"), s.paused ? t("Resume") : t("Pause")),
-      !s.paused && h("button.small.ghost", { onclick: (e) => act(async () => { await P("subtitles/scan", { body: { run: true } }); toast(t("Started")); }, e.currentTarget) }, t("Run now"))));
+      !s.paused && h("button.small", { onclick: (e) => act(async () => { await P("subtitles/scan", { body: { run: true } }); toast(t("Started")); }, e.currentTarget) }, t("Run now"))));
   }
   paint();
   timer = setInterval(paint, 15000);

@@ -339,7 +339,7 @@ async function renderDetail(root, type, id, on) {
     fill(favRow, ...(w ? [
       h("label.row", { style: { gap: "6px", minHeight: "44px" } }, autoSw, t("Download automatically when found")),
       w.note && h("span.chip.accent", w.note)] : [
-      h("span.muted", t("I'll let you know when it's available in Italian."))]));
+      !it.in_library && h("span.muted", t("I'll let you know when it's available in Italian."))].filter(Boolean)));
     autoSw.checked = !!w?.auto_download;
   };
   async function toggleFav() {
@@ -719,6 +719,7 @@ async function removeSheet(d) {
 const dlAct = (d, a, e) => act(() => P(`downloads/${d.hash}/${a}`, { body: {} }), e.currentTarget);
 
 async function renderDownloads(el, on) {
+  let all = false;
   const paint = (items) => {
     const active = items.filter((d) => ["queued", "downloading", "paused", "completed", "seeding"].includes(d.state));
     const done = items.filter((d) => !active.includes(d));
@@ -726,7 +727,8 @@ async function renderDownloads(el, on) {
       h("div.section", h("h2", t("Downloading")), h("span.muted", active.length)),
       active.length ? h("div.list", active.map(dlRow))
         : emptyState("download", t("Nothing is downloading right now."), t("Discover movies"), "#/media/discover"),
-      done.length ? [h("div.section", h("h2", t("Finished"))), h("div.list", done.slice(0, 30).map(dlRow))] : null);
+      done.length ? [h("div.section", h("h2", t("Finished"))), h("div.list", done.slice(0, all ? 100 : 5).map(dlRow)),
+        !all && done.length > 5 && h("button.m-moredl", { onclick: () => { all = true; paint(items); } }, t("Show all ({n})", { n: done.length }))] : null);
   };
   fill(el, loading());
   on((e) => e.detail.kind === "downloads" && paint(e.detail.items));

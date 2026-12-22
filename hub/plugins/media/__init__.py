@@ -178,6 +178,7 @@ class MediaPlugin(Plugin):
         hub.spawn(self.indexers.probe(), "indexer probe")
         hub.every(3600, self.indexers.probe, "indexer probe")
         hub.every(6 * 3600, self._scan, "library scan", initial_delay=5)
+        hub.every(60, self._recover, "library recover", initial_delay=60)
         hub.every(15 * 60, self.watcher.tick, "watchlist", initial_delay=90)
         hub.every(300, self.subtitles.retry, "subtitle retry", initial_delay=300)
         hub.every(120, self.scanner.tick, "subtitle scan", initial_delay=240)
@@ -194,6 +195,12 @@ class MediaPlugin(Plugin):
         await self.indexers.close()
         await self.transmission.close()
         await self.subtitles.close()
+
+    async def _recover(self):
+        """The NAS was off at the last scan: look again as soon as it answers, not hours later."""
+        if self.library.problem and not self.library.scanning and await asyncio.to_thread(self.library.reachable):
+            await self._scan()
+            self.hub.publish("attention", None)
 
     async def _scan(self):
         await self.library.scan()
