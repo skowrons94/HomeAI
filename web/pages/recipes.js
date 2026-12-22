@@ -43,11 +43,25 @@ export default {
       h("div.tabs.r-tabs", TABS.map((k) =>
         h(`button${k === tab ? ".active" : ""}`, { onclick: () => go(`#/recipes/${k}`) }, TAB_LABEL()[k]))),
       body);
+    const bar = root.querySelector(".r-tabs"), on = bar.querySelector(".active");   // six tabs: keep this one in sight
+    bar.scrollLeft = on.offsetLeft - bar.offsetLeft - (bar.clientWidth - on.offsetWidth) / 2;
     // the tab renderers are not awaited by the router: a failed request must still show a message
     Promise.resolve(({ discover: renderDiscover, week: renderWeek, mine: renderMine, fridge: renderFridge, shopping: renderShopping, today: renderToday })[tab](body))
       .catch((e) => fill(body, h("div.empty", e.message)));
   },
 };
+
+/** A tap beside a sheet (or its X, or Esc) asks before throwing away what was typed. */
+function keepTyped(sh, dirty) {
+  const bd = sh.el.closest(".backdrop");
+  const keep = (e) => {
+    const leaving = e.type === "keydown" ? e.key === "Escape" : e.target === bd || e.target.closest("header button");
+    if (!leaving || !dirty() || confirm(t("Discard your changes?"))) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+  };
+  bd.addEventListener("click", keep, true);
+  bd.addEventListener("keydown", keep);
+}
 
 // ---------------------------------------------------------------- cards
 
@@ -175,6 +189,7 @@ async function newRecipe() {
       const r = await P("recipes", { body: { title: title.value, servings: +sv.value, ingredients: ing.value, steps: steps.value } });
       s.close(); go(`#/recipes/recipe/${r.id}`);
     }, e.currentTarget) }, t("Save"))]);
+  keepTyped(s, () => [title, ing, steps].some((x) => x.value.trim()));
   title.focus();
 }
 
@@ -800,6 +815,8 @@ function quickStep(rec, idx, ctx) {
   const s = sheet(t("Edit step"), [ta,
     h("button.primary.lg", { onclick: (e) => act(() => save(ta.value.trim()), e.currentTarget) }, icon("check"), t("Save")),
     h("button.danger", { onclick: (e) => act(() => save(""), e.currentTarget) }, icon("trash"), t("Remove step"))]);
+  const was = ta.value;
+  keepTyped(s, () => ta.value !== was);
   setTimeout(() => { ta.focus(); grow(ta); }, 50);
 }
 

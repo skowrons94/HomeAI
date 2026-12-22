@@ -8,7 +8,7 @@
 .g-temp svg.i { color: #ff7a45; }
 .g-temp span { display: inline-flex; align-items: center; gap: 2px; font-weight: 600; }
 .g-temp span svg.i { color: var(--cool); width: 16px; height: 16px; }
-.g-status { gap: 7px; font-size: 13px; color: var(--muted); }
+.g-status { gap: 7px; font-size: 13px; color: var(--muted); min-height: 40px; }
 .g-status .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); }
 .g-status.warn .dot { background: var(--warn); }
 .g-status.bad .dot { background: var(--bad); }
@@ -31,6 +31,8 @@
 .h-txt .name.wrap { hyphens: auto; -webkit-hyphens: auto; overflow-wrap: anywhere; line-height: 1.2; }
 .h-txt .sub { color: var(--muted); font-size: 13px; }
 .stepper.sm { gap: 4px; }
+.c-set > span { white-space: nowrap; }
+@media (max-width: 380px) { .hrow.climate .c-set { padding-left: 0; } }
 /* heating rows: two lines (name/status/switch, then now/target) */
 .hrow.climate { flex-direction: column; align-items: stretch; gap: 4px; padding: 10px 12px; }
 .c-line { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -97,6 +99,7 @@ details.sys[open] summary { margin-bottom: 12px; }
 .t-edit button.icon { padding: 6px; }
 .t-edit button.icon { background: var(--surface); box-shadow: var(--shadow); }
 .tile.editing .more { display: none; }
+.lchip.editing { min-height: 92px; }  /* room for the name and the three buttons, not over the next chip */
 
 /* -- notes block -- */
 .notes-block { display: flex; flex-direction: column; gap: 2px; padding: 8px 12px; }

@@ -1,5 +1,5 @@
 // Bluetooth sensors panel (inside the plugin's settings sheet): nearby devices + add/remove/ignore.
-import { api, h, icon, toast, act, t } from "../app.js";
+import { api, h, icon, toast, act, fmt, t } from "../app.js";
 
 const KEYS = [["temperature", 1], ["humidity", 0], ["co2", 0], ["pressure", 0], ["illuminance", 0],
               ["moisture", 0], ["battery", 0], ["voltage", 2]];
@@ -10,7 +10,7 @@ function values(d) {
     const v = d.values?.[k];
     if (typeof v !== "number") continue;
     const u = d.units?.[k] || "";
-    parts.push(`${v.toFixed(dec)}${u === "%" || u === "°C" ? "" : " "}${u}`.replace(/(\d) ?°C/, "$1 °C"));
+    parts.push(`${k === "battery" ? "🔋 " : ""}${fmt.num(v, dec)}${u === "%" ? "" : " "}${u}`);
   }
   return parts.join(" · ");
 }
@@ -36,7 +36,7 @@ export default async function (container, plugin) {
     if (d.added) buttons.push(h("button.btn.small", { onclick: (ev) => act(async () => { await call("remove", { address: d.address }); toast(t("Removed")); await load(); }, ev.currentTarget) }, t("Remove")));
     else if (d.recognised) buttons.push(h("button.btn.small.primary", { onclick: (ev) => act(async () => { await call("add", { address: d.address }); toast(t("Added")); await load(); }, ev.currentTarget) }, t("Add")));
     if (!d.added) buttons.push(h("button.btn.small", { onclick: (ev) => act(async () => { await call("ignore", { address: d.address, ignore: !d.ignored }); await load(); }, ev.currentTarget) }, d.ignored ? t("Unignore") : t("Ignore")));
-    return h("div.row", { style: { opacity: d.ignored ? 0.5 : 1, gap: "10px", alignItems: "center" } },
+    return h("div.item", { style: { opacity: d.ignored ? 0.5 : 1, gap: "10px" } },
       icon(d.recognised ? "thermo" : "bluetooth"),
       h("div.grow", { style: { minWidth: 0, flex: "1" } },
         h("div", title, d.added && h("span.small.muted", ` · ${t("added")}`)),

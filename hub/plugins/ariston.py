@@ -381,6 +381,8 @@ class AristonPlugin(Plugin):
             zones.append(self._zone_program(z, await self._get_raw(z)))
         seen = self.hub.store.get("ariston.program_seen") or {}
         for zp in zones:
+            if not zp["plans"]:   # an empty answer of the cloud, not a change
+                continue
             old = seen.get(str(zp["zone"])) or {}
             if old.get("rev") != zp["rev"]:       # changed since we last looked, and not by Casa
                 seen[str(zp["zone"])] = {"rev": zp["rev"], "ts": time.time() if old else None, "by": "ariston"}
@@ -422,13 +424,33 @@ class AristonPlugin(Plugin):
     def _rev(cls, plans: list) -> str:
         return hashlib.sha1(json.dumps(sorted(cls._by_day(plans).items())).encode()).hexdigest()[:12]
 
-    def _check_plans(self, days) -> list[dict]:
-        """{"0": [[from, to], ...] comfort periods, ... "6"} -> the boiler's plans, equal days together."""
+    @classmethod
+    def _comfort(cls, slices: list) -> list:
+        """[[from, to], ...] comfort periods of a raw day."""
+        out = []
+        steps = sorted((int(s.get("from", 0)), int(s.get("temp", 0))) for s in slices)
+        for i, (start, level) in enumerate(steps):
+            if level != 1:
+                continue
+            end = steps[i + 1][0] if i + 1 < len(steps) else 1440
+            if out and out[-1][1] == start:
+                out[-1][1] = end
+            else:
+                out.append([start, end])
+        return out
+
+    def _check_plans(self, days, current: list = ()) -> list[dict]:
+        """{"0": [[from, to], ...] comfort periods, ... "6"} -> the boiler's plans, equal days together.
+        A day left as it is goes back untouched, whatever hours the Ariston app gave it."""
+        was = {d: p.get("slices") or [] for p in current for d in p.get("days") or []}
         if not isinstance(days, dict) or sorted(days) != [str(d) for d in range(7)]:
             raise ValueError(_("The program needs all seven days"))
         groups: dict[str, dict] = {}
         for d in (1, 2, 3, 4, 5, 6, 0):
             spans, end = days[str(d)], -1
+            if was.get(d) and spans == self._comfort(was[d]):
+                groups.setdefault(json.dumps(was[d]), {"days": [], "slices": was[d]})["days"].append(d)
+                continue
             if not isinstance(spans, list) or len(spans) > self.PROGRAM_MAX_PERIODS:
                 raise ValueError(_("At most {n} comfort periods a day", n=self.PROGRAM_MAX_PERIODS))
             slices = []
@@ -452,17 +474,19 @@ class AristonPlugin(Plugin):
         z = b.get("zone")
         if z not in [zl["zone"] for zl in self.layout.get("zones", [])]:
             raise ValueError(_("Unknown zone"))
-        plans = self._check_plans(b.get("days"))
-        return await self._change_program(z, b.get("rev"), lambda cur: {**cur, "plans": plans}, backup=True)
+        return await self._change_program(
+            z, b.get("rev"), lambda cur: {**cur, "plans": self._check_plans(b.get("days"), cur["plans"])}, backup=True)
 
     async def r_program_undo(self, request):
-        """Put back the program that was there before Casa's last change."""
+        """Put back the program that was there before Casa's last change. Never over a later change
+        made in the Ariston app."""
         z = (await request.json()).get("zone")
         old = (self.hub.store.get("ariston.program_backup") or {}).get(str(z))
-        if not old:
-            raise ValueError(_("Nothing to undo"))
         seen = (self.hub.store.get("ariston.program_seen") or {}).get(str(z)) or {}
-        return await self._change_program(z, seen.get("rev"), lambda cur: {**cur, "plans": old["plans"]}, backup=False)
+        if not old or seen.get("by") != "casa":
+            raise ValueError(_("Nothing to undo"))
+        return await self._change_program(z, old.get("after") or seen.get("rev"),
+                                          lambda cur: {**cur, "plans": old["plans"]}, backup=False)
 
     async def _change_program(self, z: int, rev, make, backup: bool):
         dev = self.device
@@ -478,34 +502,68 @@ class AristonPlugin(Plugin):
                 raise web.HTTPConflict(text=_("The program was changed in the Ariston app in the meantime: check it and try again"))
             body = make(copy.deepcopy(cur))
             want = self._zone_program(z, body)["rev"]
-            if want == rev:
-                return web.json_response(self._program_view())
-            # kept before writing: whatever happens next, the old program can be put back
             backups = self.hub.store.get("ariston.program_backup") or {}
-            if backup:
-                backups[str(z)] = {"ts": time.time(), "plans": cur["plans"]}
-                self.hub.store.set("ariston.program_backup", backups)
-            base = getattr(dev.api, "_AristonAPI__api_url")
-            await dev.api._async_post(f"{base}remote/timeProgs/{dev.gateway}/ChZn{z}?umsys={dev.umsys}", body)
-            for wait in (1, 4, 8):                # believe the cloud, not the answer to the write
-                await asyncio.sleep(wait * self.READBACK)
-                got = self._zone_program(z, await self._get_raw(z))
-                if got["rev"] == want:
-                    break
-            else:
+            previous = backups.get(str(z))
+            if want != rev:
+                # kept before writing: whatever happens next, the old program can be put back
+                if backup:
+                    backups[str(z)] = {"ts": time.time(), "plans": cur["plans"], "after": want}
+                    self.hub.store.set("ariston.program_backup", backups)
+                base = getattr(dev.api, "_AristonAPI__api_url")
+                try:
+                    await dev.api._async_post(f"{base}remote/timeProgs/{dev.gateway}/ChZn{z}?umsys={dev.umsys}", body)
+                except Exception as err:   # it may have arrived all the same: the read below tells
+                    self.log.warning("zone %s: writing the weekly program failed: %s", z, err)
+                got = None
+                for wait in (1, 4, 8):                # believe the cloud, not the answer to the write
+                    await asyncio.sleep(wait * self.READBACK)
+                    try:
+                        read = self._zone_program(z, await self._get_raw(z))
+                    except Exception as err:
+                        self.log.warning("zone %s: reading the weekly program back failed: %s", z, err)
+                        continue
+                    if not read["plans"]:
+                        continue
+                    got = read
+                    if got["rev"] == want:
+                        break
+                if got is None or got["rev"] != want:
+                    self._program_ts = 0
+                    if got is None:
+                        raise web.HTTPBadGateway(text=_("Ariston didn't confirm the change: check the program before trying again"))
+                    if got["rev"] == rev:   # nothing changed: Undo keeps what it had before
+                        if backup:
+                            if previous:
+                                backups[str(z)] = previous
+                            else:
+                                backups.pop(str(z), None)
+                            self.hub.store.set("ariston.program_backup", backups)
+                        raise web.HTTPBadGateway(text=_("Ariston didn't keep the change: the program is as it was"))
+                    if backup:              # something else was saved: Undo can still put the old one back
+                        backups[str(z)]["after"] = got["rev"]
+                        self.hub.store.set("ariston.program_backup", backups)
+                        self._seen_casa(z, got["rev"])
+                    raise web.HTTPBadGateway(text=_("Ariston saved a different program: check it in the Ariston app"))
+                self._seen_casa(z, want)
+                if not backup:
+                    backups.pop(str(z), None)
+                    self.hub.store.set("ariston.program_backup", backups)
+                self._last_write = time.monotonic()
+                self.log.info("zone %s: weekly program changed", z)
+                now = got
+            try:
+                await self._read_program()
+            except Exception as err:       # saved all the same: show what was just read
+                self.log.warning("reading the weekly program failed: %s", err)
+                others = [p for p in (self._program or {}).get("zones", []) if p["zone"] != z]
+                self._program = {"zones": sorted([*others, now], key=lambda p: p["zone"])}
                 self._program_ts = 0
-                raise web.HTTPBadGateway(text=_("Ariston didn't keep the change: the program is as it was") if got["rev"] == rev
-                                         else _("Ariston saved a different program: check it in the Ariston app"))
-            seen = self.hub.store.get("ariston.program_seen") or {}
-            seen[str(z)] = {"rev": want, "ts": time.time(), "by": "casa"}
-            self.hub.store.set("ariston.program_seen", seen)
-            if not backup:
-                backups.pop(str(z), None)
-                self.hub.store.set("ariston.program_backup", backups)
-            self._last_write = time.monotonic()
-            self.log.info("zone %s: weekly program changed", z)
-            await self._read_program()
         return web.json_response(self._program_view())
+
+    def _seen_casa(self, z: int, rev: str) -> None:
+        seen = self.hub.store.get("ariston.program_seen") or {}
+        seen[str(z)] = {"rev": rev, "ts": time.time(), "by": "casa"}
+        self.hub.store.set("ariston.program_seen", seen)
 
     READBACK = 1.0   # tests: 0
 
@@ -516,7 +574,7 @@ class AristonPlugin(Plugin):
         for zp in self._program["zones"]:
             e = self.hub.entities.get(f"ariston.zone{zp['zone']}")
             st = e.state if e else {}
-            out["zones"].append({**zp, "changed": seen.get(str(zp["zone"])), "undo": str(zp["zone"]) in backups,
+            out["zones"].append({**zp, "changed": seen.get(str(zp["zone"])), "undo": str(zp["zone"]) in backups and (seen.get(str(zp["zone"])) or {}).get("by") == "casa",
                                  "entity": e.id if e else None, "name": e.name if e else "",
                                  "mode": st.get("mode"), "level_now": st.get("program_level"),
                                  "levels": [st.get("economy_temperature"), st.get("comfort_temperature")],

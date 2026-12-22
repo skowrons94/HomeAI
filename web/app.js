@@ -377,7 +377,9 @@ const NOTE_KIND = { tv: ["film", "tv"], subtitles: ["film", "tv"], note: ["edit"
 
 /** Notifications sheet: compact rows, tap to open, × to remove one, "Svuota" for all. */
 export async function openNotifications() {
-  let list = await api("notifications");
+  let list;
+  try { list = await api("notifications"); }
+  catch (e) { toast(e.message, true); return; }
   const box = h("div.notif-list");
   const clearBtn = h("button.small", { onclick: () => {
     if (!confirm(t("Delete all notifications?"))) return;
@@ -403,7 +405,8 @@ export async function openNotifications() {
   };
   draw();
   const s = sheet(t("Notifications"), [h("div.row", h("div.spacer"), clearBtn), box]);
-  if (store.unread) { await api("notifications/read", { body: {} }); store.unread = 0; updateBadge(); }
+  // marking them read is best effort: the list is already on screen
+  if (store.unread) api("notifications/read", { body: {} }).then(() => { store.unread = 0; updateBadge(); }).catch(() => {});
   return s;
 }
 
@@ -682,6 +685,10 @@ async function boot() {
   // keep the push service worker current (registered when notifications are turned on)
   if (window.isSecureContext && "serviceWorker" in navigator)
     navigator.serviceWorker.getRegistration("/").then((r) => r?.update()).catch(() => {});
+  // going elsewhere (swipe back, a link) closes what was open over the old page; as a tap beside it,
+  // so a sheet with something typed still asks first
+  window.addEventListener("hashchange", () =>
+    document.querySelectorAll("body > .backdrop:not(#login)").forEach((b) => b.click()));
   window.addEventListener("hashchange", render);
   window.addEventListener("hashchange", drawNowBar);
   bus.addEventListener("entity", (e) => { if (e.detail?.kind === "media_player") drawNowBar(); });

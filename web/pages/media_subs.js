@@ -78,7 +78,14 @@ export function openSubsSheet(meta, { onChange } = {}) {
         mine.origin === "translated" && h("button", { disabled: !hasProviders(), onclick: start_("auto") }, icon("search"), t("Look for a real one")),
         mine.editable && adapting !== mine.name && h("button.ghost", { onclick: () => { adapting = mine.name; adaptState = null; paint(); } }, t("Out of sync? Adjust the timing")))];
     }
+    const inside = (data.embedded || []).some((x) => x.lang === data.language);
     const missed = st.status === "not_found" || st.status === "error" || (fresh && job.kind === "auto" && job.ok === false);
+    if (inside) {
+      return [failed, h("div.ms-card.ok",
+        h("div.ms-head", h("span.ms-mark", icon("check")), h("div.ms-grow", h("b", t("{lang} subtitles ready", { lang })),
+          h("div.small.muted", t("Inside the video: pick them in the player.")))),
+        h("button.ghost", { disabled: !hasProviders(), onclick: start_("auto") }, icon("search"), t("Also look for a separate file")))];
+    }
     const options = missed ? st.options || [] : [];
     const again = st.more > 0 ? t("Try {n} more", { n: Math.min(3, st.more) }) : missed ? t("Search again") : t("Find {lang} subtitles", { lang });
     return [failed, h("div.ms-card",

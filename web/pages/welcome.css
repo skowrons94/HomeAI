@@ -6,7 +6,7 @@ body.welcome-mode main { padding: 0; max-width: none; margin: 0; width: 100%; }
 .wl-top { display: flex; align-items: center; gap: 8px; }
 .wl-brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 20px; letter-spacing: -0.03em; }
 .wl-brand svg { width: 22px; height: 22px; fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.wl-skipall { color: var(--muted); font-size: 13px; padding: 6px 10px; }
+.wl-skipall { color: var(--muted); font-size: 13px; padding: 6px 10px; min-height: 44px; }
 .wl-dots { display: flex; gap: 6px; }
 .wl-dot { flex: 1; height: 5px; border-radius: 3px; background: var(--line); transition: background .2s; }
 .wl-dot.done { background: color-mix(in srgb, var(--accent) 55%, transparent); }

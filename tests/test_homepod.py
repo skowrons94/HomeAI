@@ -102,6 +102,13 @@ def case(connect=None, **kw):
 tick = lambda s=0.05: asyncio.sleep(s)  # noqa: E731
 
 
+async def until(cond, limit=5.0):
+    """Wait for something to happen, however busy the computer is."""
+    end = asyncio.get_running_loop().time() + limit
+    while not cond() and asyncio.get_running_loop().time() < end:
+        await asyncio.sleep(0.01)
+
+
 @case()
 async def test_found_named_and_placed_in_its_room(env):
     env.p.seen("Cucina", "192.168.0.70", 7000, PROPS)
@@ -146,7 +153,7 @@ async def test_lost_connection_is_replaced_and_old_callbacks_ignored(env):
     first = env.atvs[0]
     old = first.listener
     old.connection_lost(None)
-    await tick(0.1)
+    await until(lambda: len(env.atvs) == 2 and env.e.available)
     assert first.closed and len(env.atvs) == 2 and env.e.available
     old.playstatus_update(None, playing(title="stale"))
     old.connection_closed()

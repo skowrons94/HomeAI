@@ -364,7 +364,7 @@ export default {
           h("p.muted.small.fx-note", [fmt.bytes(it.size), it.mtime && fmt.date(it.mtime, { weekday: false }), parent(it.path) || r.name].filter(Boolean).join(" · ")),
           h("div.fx-actions",
             it.kind === "pdf" ? h("a.btn", { href: raw, target: "_blank", rel: "noopener" }, icon("expand"), t("Open")) : "",
-            h("a.btn.primary", { href: fileUrl(r.id, it, "raw", { dl: 1 }), download: it.name }, icon("download"), t("Download")),
+            h("a.btn.primary", { href: fileUrl(r.id, it, "raw", { dl: 1 }), download: it.name }, icon("download"), t("Download to phone")),
             hashOf(r.id, parent(it.path)) !== location.hash
               ? h("button", { onclick: () => { s.close(); go(hashOf(r.id, parent(it.path))); } }, icon("folder"), t("Open folder")) : ""));
       }

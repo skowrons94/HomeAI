@@ -64,6 +64,7 @@ UA = "Casa v1"
 TIMEOUT = aiohttp.ClientTimeout(total=20)
 MAX_ZIP = 5 * 1024 * 1024
 MAX_TRIES = 3
+JUDGE = 2         # version of the timing check: raise it when it changes what is accepted
 RETRY_EVERY = 6 * 3600
 RETRY_DAYS = 14
 SUB_EXTS = {".srt", ".ass", ".ssa", ".sub", ".vtt"}
@@ -942,7 +943,7 @@ class Subtitles:
         if before is None and not now.get("rejected"):
             self.store.delete(f"media.subs.{sha(v.path)}")
             return
-        keep = {k: now[k] for k in ("rejected", "options") if k in now}
+        keep = {k: now[k] for k in ("rejected", "judge", "options") if k in now}
         st = {**(before or {"path": v.path, "status": "none"}), **keep}
         if st.get("status") == "searching":
             st["status"] = "none"
@@ -1145,7 +1146,8 @@ class Subtitles:
         if not cands:
             return miss(_("only subtitles for other films or versions were found") if others
                         else _("no subtitles found online"))
-        rejected = set(prev.get("rejected") or [])
+        # verdicts of an older checker don't count: it refused subtitles that do fit
+        rejected = set(prev.get("rejected") or []) if prev.get("judge") == JUDGE else set()
         fresh = [c for c in cands if f"{c.provider}:{c.id}" not in rejected]
         if not fresh:
             return miss(_("nothing new since the last search"))
@@ -1201,7 +1203,7 @@ class Subtitles:
                     options.append({"provider": c.provider, "id": c.id, "release": c.release or c.name, "lang": self.lang,
                                     "score": res.get("score") or 0, "why": last, "hi": c.hi})
                     options = sorted(options, key=lambda o: -o["score"])[:KEEP_OPTIONS]
-                self._set(v, rejected=sorted(rejected)[-50:], options=options)
+                self._set(v, rejected=sorted(rejected)[-50:], judge=JUDGE, options=options)
                 log.info("subtitles: rejected %s %s for %s: %s", c.provider, c.release,
                          Path(v.path).name, last)
                 if res.get("blind"):        # the next one could not be judged either: don't spend a download on it

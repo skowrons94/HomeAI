@@ -141,12 +141,14 @@ function trackerMenu() {
     } }, t("Test"));
     return h("form.tr-card.stack", { onsubmit: async (e) => {
       e.preventDefault();
-      if (!valid()) return;
+      const send = e.currentTarget.querySelector("button[type=submit]");
+      if (!valid() || send.disabled) return;
+      send.disabled = true;   // a second tap would add the tracker twice
       try {
         if (cur.id) await api(`p/torrents/trackers/${cur.id}`, { method: "PUT", body: body() });
         else await api("p/torrents/trackers", { body: body() });
         edit = null; await reload();
-      } catch (err) { msg.className = "tr-health bad"; msg.textContent = err.message; }
+      } catch (err) { msg.className = "tr-health bad"; msg.textContent = err.message; send.disabled = false; }
     } },
       h("h3", cur.id ? t("Edit tracker") : t("Add tracker")),
       h("label.tr-field", t("Name"), name),
@@ -170,7 +172,7 @@ function draw({ loading = false, more = false, error = "" } = {}) {
   if (error) body.push(h("div.tr-error", { role: "alert" }, icon("alert"), h("span", error)));
   body.push(...state.results.map(card));
   if (loading) body.push(h("div.empty", t("Searching…")));
-  else if (!state.results.length && state.q && !error) body.push(h("div.empty", t("No results.")));
+  else if (!state.results.length && !error) body.push(h("div.empty", state.q ? t("No results.") : t("Type what you are looking for and tap Search.")));
   if (!loading && more) body.push(h("button.tr-more", { onclick: () => run(true) }, t("Load more")));
   els.list.replaceChildren(...body);
   els.go.disabled = loading;
@@ -215,8 +217,11 @@ function downloadSheet(r) {
   const field = (label, value, set, attrs = {}) => h("label.tr-field", label,
     h("input", { value: value ?? "", oninput: (e) => set(e.target.value), ...attrs }));
 
+  let asked = 0;   // two kinds tapped quickly: the last one wins, not the slowest answer
   async function load(kind, query) {
+    const my = ++asked;
     const d = await api("p/torrents/identify", { body: { title: r.title, kind, query } });
+    if (my !== asked) return;
     Object.assign(st, { kind: d.kind, guess: d.guess || {}, candidates: d.candidates || [], available: d.available || {} });
     if (st.kind === "game") st.platforms = await platformsList();
     st.pick = st.candidates[0] || null;

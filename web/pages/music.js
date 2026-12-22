@@ -1107,7 +1107,7 @@ async function drawYears(tag, when) {
     facets.genres.map((g) => h("optgroup", { label: GROUPS[g.group] || g.group }, g.tags.map((x) => h("option", { value: x }, cap(x))))));
   select.value = tag;
   const chips = [chip(t("Any year"), null, !year, () => open(tag, "-")),
-    ...decades().map((d) => chip(`${d}s`, null, decade === d, () => open(tag, `${d}s`)))];
+    ...decades().map((d) => chip(t("{d}s", { d }), null, decade === d, () => open(tag, `${d}s`)))];
   const years = decade ? h("div.mu-chips", chip(t("Whole decade"), null, isDecade, () => open(tag, `${decade}s`)),
     Array.from({ length: 10 }, (_, i) => decade + i).filter((y) => y <= facets.year)
       .map((y) => chip(String(y), null, !isDecade && year === y, () => open(tag, String(y))))) : null;
@@ -1526,7 +1526,7 @@ function openOutputs(onDone) {
         h("span.mu-row-t", h("b", name), sub ? h("span.mu-meta", sub) : null), view.output === id ? icon("check") : null), extra);
     put(list, 
       opt(PHONE, t("This phone"), t("Plays in the app"), ic("phone")),
-      ...outputs.list.map((o) => opt(o.id, o.name, joinMeta(o.model, o.address, o.needs_pairing ? t("Needs pairing") : ""), icon("speaker"),
+      ...outputs.list.map((o) => opt(o.id, o.name, joinMeta(o.model === "Unknown" ? "" : o.model, o.address, o.needs_pairing ? t("Needs pairing") : ""), icon("speaker"),
         (o.needs_pairing || o.password) ? h("button.mu-setup", { onclick: () => outputSetup(o, paint) }, t("Set up")) : null)),
       outputs.list.length ? null : h("div.mu-note" + (outputs.error ? ".err" : ""),
         outputs.error || (outputs.loaded ? t("No AirPlay devices found yet.") : t("Looking for devices…"))));

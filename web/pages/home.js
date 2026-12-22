@@ -5,7 +5,7 @@
 // Sections of both views can be reordered/hidden with ✎, saved per person (store.prefs.home).
 import { attentionBanner } from "./attention.js";
 import { api, h, icon, sheet, bus, store, callEntity, act, debounce, fmt, toast, t, savePrefs, locale,
-         ensureCss, go, hasPlugin } from "../app.js";
+         ensureCss, errorCard, go, hasPlugin } from "../app.js";
 
 const KIND_ORDER = ["climate", "water_heater", "media_player", "tv", "speaker", "light", "switch", "sensor"];
 const SYS = "__system";  // full view: the hub's own sensors (system plugin)
@@ -23,14 +23,15 @@ export default {
     let editing = false;
     const hp = () => store.prefs?.home || {};
     const view = () => (hp().view === "full" ? "full" : "simple");
+    // the layout changes on screen at once; a hub that can't save it says so
+    const saveHome = (patch) => act(() => savePrefs({ home: { ...hp(), ...patch } }, { rerender: false })).then(() => draw());
 
     /** Ordered, hideable sections; `key` keeps each view's own order ("simple" / "full"). */
     const sections = (ids, key) => {
       const p = hp()[key] || {}, mine = p.order || [], hidden = new Set(p.hidden || []);
       const rank = (id) => (mine.includes(id) ? mine.indexOf(id) : 1000 + ids.indexOf(id));
       const sorted = [...ids].sort((a, b) => rank(a) - rank(b));
-      const save = (o, hid) => savePrefs({ home: { ...hp(), [key]: { order: o, hidden: [...hid] } } },
-                                         { rerender: false }).then(draw);
+      const save = (o, hid) => saveHome({ [key]: { order: o, hidden: [...hid] } });
       const move = (id, d) => { const o = [...sorted], i = o.indexOf(id); [o[i], o[i + d]] = [o[i + d], o[i]]; save(o, hidden); };
       const head = (id, title, extra) => h(`div.section${hidden.has(id) ? ".off" : ""}`, h("h2", title), extra,
         editing && [h("div.spacer"),
@@ -44,8 +45,7 @@ export default {
 
     // tiles: order and size per person (prefs.home.tiles), hiding for everybody (entity "hidden")
     const tp = () => hp().tiles || {};
-    const saveTiles = (patch) => savePrefs({ home: { ...hp(), tiles: { ...tp(), ...patch } } },
-                                           { rerender: false }).then(draw);
+    const saveTiles = (patch) => saveHome({ tiles: { ...tp(), ...patch } });
     const hide = (e, hidden) => act(() => api(`entities/${encodeURIComponent(e.id)}`, { method: "PATCH", body: { hidden } }))
       .then(() => hidden && toast(t("Hidden for everybody: {name}", { name: e.name })));
     /** Edit-mode overlay on a tile/chip/row: move (◀ ▶), wide/narrow, hide for everybody. */
@@ -74,8 +74,7 @@ export default {
     const viewSwitch = () => h("div.card.row", { style: { marginBottom: "6px" } },
       h("b", t("Home view")), h("div.spacer"),
       h("div.seg", [["simple", t("Simple")], ["full", t("Complete")]].map(([v, l]) =>
-        h(`button${view() === v ? ".active" : ""}`, { onclick: () =>
-          savePrefs({ home: { ...hp(), view: v } }, { rerender: false }).then(draw) }, l))));
+        h(`button${view() === v ? ".active" : ""}`, { onclick: () => saveHome({ view: v }) }, l))));
 
     const drawFull = () => {
       const visible = [...store.entities.values()].filter((e) => !e.attrs.hidden);
@@ -576,7 +575,7 @@ function climateTile(e) {
   const modes = a.modes || [];
   return h(`div.card.tile.heat.span2${st.heating ? ".active" : ""}`,
     top(e, water ? "shower" : "flame",
-        st.heating ? t("Heating now") : st.mode === "off" ? t("Off") : st.mode === "auto" ? t("Schedule") : t("Idle")),
+        st.heating ? t("Heating now") : st.mode === "off" ? t("Off") : water ? t("Ready") : st.mode === "auto" ? t("Schedule") : t("Idle")),
     h("div.row",
       h("div.big", fmt.temp(st.current_temperature), h("small", "°C")),
       h("div.spacer"),
@@ -744,7 +743,7 @@ function powerBtn(e) {
 function speakerFull(e) {
   const st = e.state, sources = e.attrs.sources || [];
   return h(`div.card.tile.span2${st.on ? ".active" : ""}`,
-    top(e, "speaker", st.on ? `${st.source || ""}${st.playing ? ` · ${t("playing")}` : ""}` : t("Standby")),
+    top(e, "speaker", st.on ? `${sourceName(st.source)}${st.playing ? ` · ${t("playing")}` : ""}` : t("Standby")),
     h("div.row",
       powerBtn(e),
       h("button.icon", { onclick: () => act(() => callEntity(e.id, "mute", { value: !st.muted })) },
@@ -755,7 +754,7 @@ function speakerFull(e) {
     h("div.row",
       sources.length > 0 && h("select", { style: { width: "auto", padding: "6px 10px" },
         onchange: (ev) => act(() => callEntity(e.id, "set_source", { source: ev.target.value })) },
-        sources.map((s) => h("option", { value: s, selected: s === st.source }, s))),
+        sources.map((s) => h("option", { value: s, selected: s === st.source }, sourceName(s)))),
       h("div.spacer"),
       e.actions.includes("previous") && h("button.icon.ghost", { onclick: () => act(() => callEntity(e.id, "previous")) }, icon("prev")),
       e.actions.includes("play_pause") && h("button.icon", { onclick: () => act(() => callEntity(e.id, "play_pause")) },
@@ -870,16 +869,17 @@ async function sensorDetail(e) {
       return h("div.card", h("div.row", h("h3", labelOf(k)),
         h("span.muted.small", `${fmtNum(e.state[k])} ${unitOf(e, k)}`), h("div.spacer"),
         h("a.small", { href: `#/history/${encodeURIComponent(e.id)}:${k}`, onclick: () => s.close() }, t("Open in History"))), c);
-    })); } catch (err) { toast(err.message, true); return; }
+    })); } catch (err) {
+      if (my === drawSeq) body.replaceChildren(errorCard(err.message, { retry: draw }));
+      return;
+    }
     if (my !== drawSeq) return;   // an older range answering after a newer tap
     body.replaceChildren(
       h("div.seg", [24, 168, 720].map((hr) => h(`button${hr === hours ? ".active" : ""}`,
         { onclick: () => { hours = hr; draw(); } }, hr === 24 ? t("24 h") : hr === 168 ? t("7 days") : t("30 days")))),
       ...charts,
-      h("div.small.muted", Object.entries(e.attrs)
-        .filter(([k, v]) => !["hidden", "measures", "units", "history", "primary", "group", "icon"].includes(k)
-                            && typeof v !== "object")
-        .map(([k, v]) => `${k}: ${v}`).join(" · ")));
+      h("div.small.muted", [e.attrs.manufacturer, e.attrs.model, e.attrs.address,
+        e.attrs.rssi !== undefined && `${t("Signal")} ${e.attrs.rssi} dBm`].filter(Boolean).join(" · ")));
   };
   draw();
   return s;

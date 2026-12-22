@@ -2,7 +2,7 @@
 // Data: /api/p/ariston/{today,usage,sessions,summary}. Gas figures come from the boiler's own daily
 // counters (about an hour late), on/off times from the hub's polling (about 2 minutes).
 import { api, h, icon, store, bus, ensureCss, fmt, t, locale, errorCard, sheet, act, toast, callEntity, debounce } from "../app.js";
-import { editDay, hhmm } from "./heating_program.js";
+import { editDay, hhmm, keepTyped } from "./heating_program.js";
 
 const C_HEAT = "#ff7a45", C_DHW = "#33a4d8", C_OUT = "#30b85a", C_OTHER = "#9a9aa5";
 const num = (v, d = 1) => (v === null || v === undefined ? "–" : fmt.num(v, d));
@@ -32,7 +32,7 @@ export default {
 
     root.append(
       h("header.page", h("h1", t("Heating")), h("div.spacer"),
-        h("button.icon", { title: t("Refresh"), onclick: load }, icon("refresh"))),
+        h("button.icon", { title: t("Refresh"), "aria-label": t("Refresh"), onclick: (e) => act(() => Promise.all([load(), loadProgram(true)]), e.currentTarget) }, icon("refresh"))),
       note, now, progBox, tips,
       h("div.section", h("h2", t("Today"))), todayBox,
       h("div.section", h("h2", t("Gas use")), h("div.spacer"), rangeSeg()), chartBox,
@@ -61,7 +61,7 @@ export default {
       const [a, b, c, d] = await Promise.allSettled([
         api("/api/p/ariston/today"), api(`/api/p/ariston/usage?days=${r0}`),
         api("/api/p/ariston/sessions?days=4"), api("/api/p/ariston/summary")]);
-      if (a.status === "rejected" && d.status === "rejected") {
+      if (a.status === "rejected" && d.status === "rejected" && !today && !summary) {   // keep what is on screen
         root.replaceChildren(errorCard(a.reason?.message, { title: t("Heating data unavailable"), retry: () => location.reload() }));
         return;
       }
@@ -71,8 +71,8 @@ export default {
 
     async function loadProgram(refresh = false) {
       try { program = await api(`/api/p/ariston/program${refresh ? "?refresh=1" : ""}`); }
-      catch (e) { program = { error: e.message }; }
-      drawProgram();
+      catch (e) { if (!program?.zones) program = { error: e.message }; }
+      if (Date.now() - progTouched > 4000) drawProgram();
     }
 
     // -- weekly program: when the time program uses comfort / economy, and the two temperatures --
@@ -326,6 +326,8 @@ export default {
           s.close(); toast(t("Saved")); load();
         }, e.currentTarget) }, t("Save"))]);
       paint();
+      const was = JSON.stringify(rows);
+      keepTyped(s, () => JSON.stringify(rows) !== was);
     }
 
     // -- log ---------------------------------------------------------------------------------------------
@@ -380,11 +382,13 @@ export default {
       bus.addEventListener("entity", on);
       return () => bus.removeEventListener("entity", on);
     })() : () => {};
-    const timer = setInterval(() => { if (!document.hidden) load(); }, 120000);
+    // the program too: it may have been changed in the Ariston app while the page stays open
+    const timer = setInterval(() => { if (!document.hidden) { load(); loadProgram(); } }, 120000);
     const onResize = () => drawChart();
     window.addEventListener("resize", onResize);
 
     const stop = () => { clearInterval(timer); off(); window.removeEventListener("resize", onResize); };
+    if (!program) progBox.replaceChildren(h("div.card.heat-hint.muted", t("Reading the weekly program…")));
     loadProgram(true);      // opened: read what the Ariston app may have changed
     try { await load(); } catch (e) { stop(); throw e; }
     return stop;

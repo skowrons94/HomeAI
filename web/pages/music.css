@@ -87,7 +87,7 @@
 .mu-dtitle { font-size: 20px; font-weight: 750; line-height: 1.2; overflow-wrap: anywhere; letter-spacing: -0.01em; }
 .mu-dtitle.small { font-size: 16px; }
 .mu-sub { font-size: 14px; opacity: .85; }
-.mu-link { background: none; padding: 0; min-height: 32px; justify-content: flex-start; color: var(--accent); font-size: 14px; text-align: left; white-space: normal; }
+.mu-link { background: none; padding: 0; min-height: 40px; justify-content: flex-start; color: var(--accent); font-size: 14px; text-align: left; white-space: normal; }
 .mu-chips-in { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .mu-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .mu-actions button { min-height: 44px; flex: 1 1 130px; white-space: normal; padding: 8px 10px; font-size: 14px; }
@@ -237,7 +237,7 @@
 .mu-dhero::after { content: ""; position: absolute; inset: 0; z-index: -1; background: color-mix(in srgb, var(--surface) 66%, transparent); }
 .mu-dhero .mu-cov.big { width: 40%; max-width: 168px; }
 .mu-dhero .mu-ainfo { gap: 5px; }
-.mu-dhero .mu-link { min-height: 32px; }
+.mu-dhero .mu-link { min-height: 40px; }
 .mu-actions a.btn { min-height: 44px; flex: 1 1 130px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 10px;
   font-size: 14px; white-space: normal; text-align: center; text-decoration: none; }
 .mu-link { display: inline-flex; align-items: center; }

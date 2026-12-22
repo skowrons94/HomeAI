@@ -2,7 +2,7 @@
 .n-head h1 { margin: 0; }
 .n-head button, .n-card, .n-add, .n-actions button { min-height: 44px; }
 .n-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
-.n-grid > .n-empty { grid-column: 1 / -1; }
+.n-grid > .n-empty, .n-grid > .err-card { grid-column: 1 / -1; }
 @media (min-width: 700px) { .n-grid { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } }
 
 .c-yellow { --nc: #ffd84d; } .c-blue { --nc: #5aa9ff; } .c-green { --nc: #4cc77a; }

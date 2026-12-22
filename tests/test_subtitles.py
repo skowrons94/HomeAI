@@ -1063,6 +1063,20 @@ def test_near_misses_become_a_choice_without_a_second_download():
         assert subs.state(v.path)["options"] == [] and (d / "Film (2020) 1080p.it.srt").exists()
 
 
+def test_verdicts_of_an_older_checker_are_forgotten():
+    good = S.format_srt(fake_cues(n=400, seed=7)).encode()
+    with tempfile.TemporaryDirectory() as tmp:
+        d, v, subs, _ = film(tmp, {"good": good}, fake_cues(n=400, seed=7, texts=EN))
+        key = [f"{c.provider}:{c.id}" for c in asyncio.run(subs.providers.search(v))]
+        subs._set(v, status="not_found", rejected=key, judge=S.JUDGE)
+        assert asyncio.run(subs.fetch(v))["status"] == "not_found" and not subs.providers.downloaded   # ours: stands
+        st = subs.state(v.path)
+        st.pop("judge")
+        subs.store.set(f"media.subs.{S.sha(v.path)}", st)
+        assert asyncio.run(subs.fetch(v))["status"] in ("in_sync", "adapted")
+        assert (d / "Film (2020) 1080p.it.srt").exists()
+
+
 def test_daily_limit_waits_for_the_reset_and_restart_leaves_no_ghost():
     with tempfile.TemporaryDirectory() as tmp:
         d, v, subs, _ = film(tmp, {"x": b""})

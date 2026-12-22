@@ -113,5 +113,87 @@ async def program():
         assert len(cloud.posts) == n
 
 
+async def program_failures():
+    with tempfile.TemporaryDirectory() as tmp:
+        p, cloud = setup(tmp)
+        put = lambda d, rev: p.r_program_put(Req({"zone": 1, "rev": rev, "days": d}))  # noqa: E731
+        undo = lambda: p.r_program_undo(Req({"zone": 1}))  # noqa: E731
+        view = lambda r: json.loads(r.text)["zones"][0]  # noqa: E731
+        first = view(await p.r_program(Req()))
+
+        # a write the cloud drops must not replace what Undo puts back
+        a = view(await put(days(d2=[[0, 60]]), first["rev"]))
+        cloud.keep = False
+        await fails(put(days(d3=[[0, 60]]), a["rev"]), web.HTTPBadGateway)
+        cloud.keep = True
+        assert view(await undo())["rev"] == first["rev"]
+
+        # changed in the Ariston app, and noticed: an old Undo button must not overwrite it
+        b = view(await put(days(d2=[[0, 60]]), first["rev"]))
+        cloud.prog["plans"][0]["slices"] = [{"from": 0, "temp": 1}]
+        theirs = view(await reread(p))
+        assert theirs["rev"] != b["rev"] and theirs["changed"]["by"] == "ariston" and not theirs["undo"]
+        n = len(cloud.posts)
+        await fails(undo(), ValueError)
+        assert len(cloud.posts) == n
+
+        # the write arrives but the connection drops: it counts as saved
+        post = cloud._async_post
+
+        async def drops(url, body):
+            await post(url, body)
+            raise TimeoutError("lost")
+        cloud._async_post = drops
+        c = view(await put(days(d4=[[0, 60]]), theirs["rev"]))
+        assert c["changed"]["by"] == "casa" and c["undo"]
+
+        # saved, but the read that follows fails: still reported as saved
+        cloud._async_post = post
+        get, seen = cloud.async_get_thermostat_time_progs, []
+
+        async def twice(*a):
+            seen.append(1)
+            if len(seen) > 2:
+                raise TimeoutError("lost")
+            return await get(*a)
+        cloud.async_get_thermostat_time_progs = twice
+        d = view(await put(days(d5=[[0, 60]]), c["rev"]))
+        assert d["rev"] != c["rev"] and d["changed"]["by"] == "casa"
+        cloud.async_get_thermostat_time_progs = get
+
+        # an empty answer from the cloud is not a change made in the Ariston app
+        keep, cloud.prog = cloud.prog, {}
+        await reread(p)
+        cloud.prog = keep
+        assert view(await reread(p))["changed"]["by"] == "casa"
+
+        # nothing to write right after a restart (nothing read yet): answers, no crash
+        p._program, p._program_ts = None, 0
+        assert view(await put(days(d5=[[0, 60]]), d["rev"]))["rev"] == d["rev"]
+
+
+async def reread(p):
+    async with p.lock:
+        await p._read_program()
+    return web.json_response(p._program_view())
+
+
+async def untouched_days():
+    with tempfile.TemporaryDirectory() as tmp:
+        p, cloud = setup(tmp)
+        odd = [{"from": 0, "temp": 0}] + [{"from": 100 + i * 100, "temp": (i + 1) % 2} for i in range(11)]   # 6 periods, 01:40...
+        cloud.prog["plans"][0]["slices"] = odd                                       # Monday
+        z = json.loads((await p.r_program(Req())).text)["zones"][0]
+        mon = p._comfort(odd)
+        assert len(mon) == 6 and mon[0] == [100, 200]
+        await p.r_program_put(Req({"zone": 1, "rev": z["rev"], "days": days(d1=mon, d2=[[480, 600]])}))
+        by = {d: pl["slices"] for pl in cloud.prog["plans"] for d in pl["days"]}
+        assert by[1] == odd and by[2][1] == {"from": 480, "temp": 1} and by[3] == DAY
+        z = json.loads((await p.r_program(Req())).text)["zones"][0]                  # copied to another day: refused
+        await fails(p.r_program_put(Req({"zone": 1, "rev": z["rev"], "days": days(d1=mon, d3=mon, d2=[[480, 600]])})), ValueError)
+
+
 asyncio.run(program())
+asyncio.run(untouched_days())
+asyncio.run(program_failures())
 print("ok weekly program")

@@ -1,6 +1,6 @@
 // Shared feed: friends' diary (watched / rated / watchlist) and shared recipes with tips (hub/plugins/sync).
 // Routes: #/social[/diary|recipes|recipe/<slug>]
-import { api, h, icon, toast, ensureCss, act, debounce, fmt, go, hasPlugin, t, locale } from "../app.js";
+import { api, h, icon, toast, ensureCss, act, debounce, fmt, go, hasPlugin, t, locale, errorCard, reload } from "../app.js";
 
 const P = (path, opts) => api(`p/sync/${path}`, opts);
 const enc = encodeURIComponent;
@@ -31,14 +31,12 @@ export default {
   async render(root, args) {
     ensureCss(`/static/pages/social.css?v=${window.CASA_V}`);
     const [view, slug] = args;
-    if (!hasPlugin("sync")) { fill(root, h("div.empty", t("Shared feed is off: set it up in Settings."))); return; }
+    const off = () => fill(root, h("div.s-head", h("h1", t("Feed"))), h("div.empty", t("Shared feed is off: set it up in Settings."),
+      h("div", { style: { marginTop: "12px" } }, h("button.primary", { onclick: () => go("#/settings") }, icon("settings"), t("Open Settings")))));
+    if (!hasPlugin("sync")) return off();
     let st;
-    try { st = await P("status"); } catch (e) { fill(root, h("div.empty", e.message)); return; }
-    if (!st.configured) {
-      fill(root, h("div.empty", t("Shared feed is off: set it up in Settings."),
-        h("div", { style: { marginTop: "12px" } }, h("button.primary", { onclick: () => go("#/settings") }, icon("settings"), t("Open Settings")))));
-      return;
-    }
+    try { st = await P("status"); } catch (e) { fill(root, errorCard(e.message, { retry: reload })); return; }
+    if (!st.configured) return off();
     if (view === "recipe" && slug) { await renderRecipe(root, slug); return; }
 
     const tab = view === "recipes" ? "recipes" : "diary";

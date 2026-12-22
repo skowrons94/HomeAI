@@ -25,7 +25,8 @@ button.fx-row:active { transform: none; background: var(--surface-2); }
 .fx-crumbs { display: flex; align-items: center; gap: 2px; overflow-x: auto; white-space: nowrap; scrollbar-width: none;
   margin: -12px 0 10px; font-size: 14px; }
 .fx-crumbs::-webkit-scrollbar { display: none; }
-.fx-crumbs a, .fx-crumbs span { padding: 8px 2px; }
+.fx-crumbs a, .fx-crumbs span { padding: 10px 6px; }
+.fx-crumbs > a:first-child { padding-left: 2px; min-width: 40px; }
 .fx-crumbs span { color: var(--muted); }
 .fx-crumbs svg.i { width: 14px; height: 14px; color: var(--muted); }
 .fx-search { position: relative; margin-bottom: 10px; }

@@ -290,7 +290,7 @@ function detailBody(g) {
         sub ? h("div.gm-sub", sub) : null, h("div.gm-meta", sub2),
         h("div.gm-chips-in", stateChip(g),
           m?.rating != null ? h("span.chip.gm-rate", icon("star"), `${fmt.num(m.rating / 10, 1)}/10`) : null))),
-    m?.genres?.length ? h("div.gm-genres", m.genres.map((x) => h("span.chip", x))) : null,
+    m?.genres?.length ? h("div.gm-genres", m.genres.map((x) => h("span.chip", t(x)))) : null,
     g.state === "installing" ? h("div.stack", { style: { gap: "6px" } },
       h("div.progress", h("div", { style: { width: `${pct(g)}%` } })),
       h("div.gm-note", g.kind === "installer" && data.deck?.installers_supported
@@ -675,7 +675,7 @@ function discoverBody(it, d, ctx) {
           d.coming_soon ? h("span.chip.accent", t("Coming soon")) : null,
           d.metacritic != null ? h("span.chip.gm-rate", "Metacritic", ` ${d.metacritic}`) : null,
           d.rating != null ? h("span.chip.gm-rate", icon("star"), `${score10(d)}/10`) : null))),
-    (d.genres || []).length ? h("div.gm-genres", d.genres.map((x) => h("span.chip", x))) : null,
+    (d.genres || []).length ? h("div.gm-genres", d.genres.map((x) => h("span.chip", t(x)))) : null,
     price || d.discount ? h("div.gm-pricebox",
       d.discount ? h("span.gm-b.disc", `−${d.discount}%`) : null,
       price ? h("b", price) : null, d.was ? h("s", d.was) : null) : null,
@@ -1005,7 +1005,7 @@ function drawChips() {
     chip(t("Installed"), inst, view.filter === "installed", set("installed")),
     upd ? chip(t("Updates"), upd, view.filter === "update", set("update")) : null,
     gcount.length ? h("button.chip.gm-fchip.gm-genrechip" + (view.genre ? ".on" : ""), { onclick: openGenres, "aria-haspopup": "dialog" },
-      view.genre || t("Genre"), icon(view.genre ? "x" : "right")) : null,
+      view.genre ? t(view.genre) : t("Genre"), icon(view.genre ? "x" : "right")) : null,
     ...(sys.length > 1 ? sys.map((s) => chip(platName(s.key), s.count, view.filter === `p:${s.key}`, set(`p:${s.key}`))) : [])].filter(Boolean));
   els.chips.parentElement.hidden = !gs.length;
 }
@@ -1024,7 +1024,7 @@ function openGenres() {
   if (view.genre) { view.genre = ""; saveView(); drawLibrary(); return; }    // the chip doubles as "clear"
   const s = sheet(t("Genre"), [h("div.gm-list", genreCounts().map(([name, n]) =>
     h("button.gm-opt", { onclick: () => { view.genre = name; saveView(); s.close(); drawLibrary(); } },
-      h("span", name), h("span.gm-count", fmt.num(n)))))]);
+      h("span", t(name)), h("span.gm-count", fmt.num(n)))))]);
 }
 
 function openSort() {

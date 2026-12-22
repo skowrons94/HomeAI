@@ -1,6 +1,6 @@
 // Household notes: sticky-note cards, tick checklists in place, edit in a sheet (hub/plugins/notes.py).
 // Route: #/notes. Live: the hub publishes event "notes" ({items}) after every change.
-import { api, h, icon, toast, sheet, ensureCss, act, bus, fmt, t } from "../app.js";
+import { api, h, icon, toast, sheet, ensureCss, act, bus, fmt, t, errorCard } from "../app.js";
 
 const P = (path, opts) => api(`p/notes/${path}`, opts);
 const COLORS = ["yellow", "blue", "green", "pink", "gray"];
@@ -88,7 +88,7 @@ function openNote(n) {
   const pin = h("label.n-pinrow", h("input", { type: "checkbox", checked: cur.pinned, onchange: (e) => { cur.pinned = e.target.checked; } }),
     h("span", t("Pin to the top")));
 
-  let sh;
+  let sh, before;
   const finish = () => { sh.close(); };
   const body = () => ({
     text: cur.text.trim(),
@@ -109,8 +109,9 @@ function openNote(n) {
       notes = notes.filter((x) => x.id !== n.id);
       toast(t("Note deleted"));
       editing = false; finish();
-    });
+    }, del);
   } }, icon("trash"), t("Delete"));
+  before = JSON.stringify(body());
 
   sh = sheet(isNew ? t("New note") : t("Edit note"), [
     text,
@@ -121,11 +122,25 @@ function openNote(n) {
     pin,
     h("div.row.n-actions", del, h("div.spacer"), saveBtn),
   ], { onClose: () => { editing = false; if (stale) { stale = false; refresh(); } else draw(); } });
+  // a tap beside the sheet (or the X) must not silently throw away what was typed
+  const bd = sh.el.closest(".backdrop");
+  const keep = (e) => {
+    const leaving = e.type === "keydown" ? e.key === "Escape" : e.target === bd || e.target.closest("header button");
+    if (!leaving || JSON.stringify(body()) === before || confirm(t("Discard your changes?"))) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+  };
+  bd.addEventListener("click", keep, true);
+  bd.addEventListener("keydown", keep);
   if (isNew) setTimeout(() => text.focus(), 50);
 }
 
 async function refresh() {
-  try { notes = await P("notes"); } catch (e) { toast(e.message, true); }
+  try { notes = await P("notes"); }
+  catch (e) {
+    // "No notes yet" would be a lie when they just could not be read
+    if (!notes.length && grid?.isConnected) return grid.replaceChildren(errorCard(e.message, { retry: refresh }));
+    toast(e.message, true);
+  }
   draw();
 }
 

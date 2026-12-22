@@ -12,6 +12,7 @@
 .heat-note svg { width: 18px; height: 18px; flex: none; color: var(--warn); margin-top: 1px; }
 .heat-tip { display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; margin-bottom: 8px;
             border-radius: var(--radius-sm); background: color-mix(in srgb, var(--accent) 12%, transparent); font-size: 14px; }
+.heat-prog ~ div > .heat-tip:first-child { margin-top: 12px; }
 .heat-tip svg { width: 18px; height: 18px; flex: none; color: var(--accent); margin-top: 1px; }
 
 .heat-today, .heat-chart { padding: 14px 14px 12px; }
@@ -47,7 +48,8 @@
 .heat-totals { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 @media (min-width: 700px) { .heat-totals { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .heat-total { padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
-.heat-total > .muted:first-child { text-transform: capitalize; font-weight: 600; }
+.heat-total > .muted:first-child { font-weight: 600; }
+.heat-total > .muted:first-child::first-letter { text-transform: uppercase; }
 .heat-total .big { font-size: 24px; font-variant-numeric: tabular-nums; }
 .heat-split { display: flex; gap: 14px; font-size: 13px; color: var(--muted); }
 .heat-split span { display: inline-flex; align-items: center; gap: 6px; }
@@ -91,7 +93,7 @@
 .heat-level.economy { --c: #6c8cd5; }
 .heat-level-ctl { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .heat-level-ctl b { font-size: 20px; font-variant-numeric: tabular-nums; }
-.heat-level-ctl button { width: 36px; height: 36px; font-size: 20px; }
+.heat-level-ctl button { width: 44px; height: 44px; font-size: 20px; }
 .heat-pweek { display: flex; flex-direction: column; gap: 6px; }
 .heat-prow, .heat-pticks { display: grid; grid-template-columns: 36px minmax(0, 1fr); column-gap: 10px; align-items: center; }
 .heat-pday { font-size: 12.5px; font-weight: 600; text-transform: capitalize; color: var(--muted); }

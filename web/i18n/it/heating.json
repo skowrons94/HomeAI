@@ -105,6 +105,9 @@
   "Nothing to undo": "Niente da annullare",
   "This program can only be changed in the Ariston app": "Questo programma si può cambiare solo dall'app Ariston",
   "The program was changed in the Ariston app in the meantime: check it and try again": "Nel frattempo il programma è stato cambiato nell'app Ariston: controllalo e riprova",
+  "Ariston didn't confirm the change: check the program before trying again": "Ariston non ha confermato la modifica: controlla il programma prima di riprovare",
+  "Discard your changes?": "Scartare le modifiche?",
+  "Reading the weekly program…": "Leggo il programma settimanale…",
   "Ariston didn't keep the change: the program is as it was": "Ariston non ha salvato la modifica: il programma è rimasto com'era",
   "Ariston saved a different program: check it in the Ariston app": "Ariston ha salvato un programma diverso: controllalo nell'app Ariston"
 }

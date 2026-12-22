@@ -1,5 +1,5 @@
 // "Needs attention": guided fix-it flow (list + step-by-step), shared by Home, Settings and the nav badge.
-import { api, h, icon, sheet, store, toast, act, bus, go, refreshState, refreshAttention, ensureCss, t } from "../app.js";
+import { api, h, icon, sheet, store, toast, act, bus, go, refreshState, refreshAttention, ensureCss, errorCard, t } from "../app.js";
 
 const LEVELS = [
   { id: "error", get title() { return t("Not working"); }, icon: "x" },
@@ -144,8 +144,12 @@ export function openAttention(mode = "list") {
   };
 
   const draw = () => (mode === "steps" ? drawSteps() : drawList());
-  body.replaceChildren(h("div.row", h("span.spin"), h("span.muted", t("Loading..."))));
-  fetchItems().then((x) => { items = x; total = x.length; draw(); }).catch((e) => toast(e.message, true));
+  const first = () => {
+    body.replaceChildren(h("div.row", h("span.spin"), h("span.muted", t("Loading..."))));
+    fetchItems().then((x) => { items = x; total = x.length; draw(); })
+      .catch((e) => body.replaceChildren(errorCard(e.message, { retry: first })));
+  };
+  first();
   return s;
 }
 

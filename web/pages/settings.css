@@ -18,9 +18,9 @@
 
 .st-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; background: var(--surface-2);
   border-radius: var(--radius-sm); padding: 6px 8px; }
-.st-chips input { flex: 1; min-width: 100px; background: transparent; padding: 4px; border: 0; }
+.st-chips input { flex: 1; min-width: 100px; min-height: 40px; background: transparent; padding: 4px; border: 0; }
 .st-chips .chip { gap: 4px; cursor: default; }
-.st-chips .chip button { all: unset; cursor: pointer; display: inline-flex; padding: 0 2px; }
+.st-chips .chip button { all: unset; cursor: pointer; display: inline-flex; padding: 9px; margin: -9px -7px -9px -5px; }
 .st-chips .chip svg { width: 12px; height: 12px; }
 
 .st-int { cursor: pointer; }

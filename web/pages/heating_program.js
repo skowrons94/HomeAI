@@ -6,6 +6,18 @@ const STEP = 15, MAX = 4, DAY = 1440;
 const WEEK = [1, 2, 3, 4, 5, 6, 0];                         // Monday first; 0 = Sunday, as the boiler counts
 export const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 
+/** A tap beside a sheet (or its X, or Esc) asks before throwing away what was changed. */
+export function keepTyped(sh, dirty) {
+  const bd = sh.el.closest(".backdrop");
+  const keep = (e) => {
+    const leaving = e.type === "keydown" ? e.key === "Escape" : e.target === bd || e.target.closest("header button");
+    if (!leaving || !dirty() || confirm(t("Discard your changes?"))) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+  };
+  bd.addEventListener("click", keep, true);
+  bd.addEventListener("keydown", keep);
+}
+
 /** [[from, to], ...] comfort periods of a day, from the boiler's list of steps. */
 export function periods(zp, day) {
   const sl = zp.plans.find((p) => p.days.includes(day))?.slices || [], out = [];
@@ -17,9 +29,11 @@ export function periods(zp, day) {
   return out;
 }
 
-export function editDay(zp, day, onSaved) {
-  let spans = periods(zp, day).map((p) => [...p]);
-  const copyTo = new Set([day]);
+export function editDay(zp, day, onSaved, draft) {
+  const start = JSON.stringify(periods(zp, day));
+  let spans = (draft?.spans || periods(zp, day)).map((p) => [...p]);
+  const copyTo = new Set(draft?.copyTo || [day]);
+  const changed = () => JSON.stringify(spans) !== start || copyTo.size > 1;
   const list = h("div.stack"), err = h("div.small.hp-err", { role: "alert" });
   const save = h("button.primary", { onclick: () => act(store_, save) }, t("Save"));
 
@@ -63,7 +77,18 @@ export function editDay(zp, day, onSaved) {
   async function store_() {
     const mine = [...spans].sort((a, b) => a[0] - b[0]);
     const days = Object.fromEntries(WEEK.map((d) => [d, copyTo.has(d) ? mine : periods(zp, d)]));
-    const r = await api("/api/p/ariston/program", { method: "PUT", body: { zone: zp.zone, rev: zp.rev, days } });
+    let r;
+    try { r = await api("/api/p/ariston/program", { method: "PUT", body: { zone: zp.zone, rev: zp.rev, days } }); }
+    catch (e) {
+      // changed elsewhere (or not kept): go on from what the boiler has now, so that Save can work again
+      const fresh = await api("/api/p/ariston/program").catch(() => null);
+      const now = fresh?.zones.find((z) => z.zone === zp.zone);
+      if (now && now.rev !== zp.rev) {
+        const same = JSON.stringify(periods(now, day)) === start;
+        s.close(); onSaved(fresh); editDay(now, day, onSaved, same ? { spans, copyTo } : null);
+      }
+      throw e;
+    }
     toast(t("Saved: the Ariston app shows it too")); s.close(); onSaved(r);
   }
 
@@ -79,4 +104,5 @@ export function editDay(zp, day, onSaved) {
   const s = sheet(name[0].toUpperCase() + name.slice(1), [
     h("div.muted.small", t("Hours at the Comfort temperature. The rest of the day is Economy.")),
     list, err, h("b.small", t("Same hours also on")), chips, save]);
+  keepTyped(s, changed);
 }

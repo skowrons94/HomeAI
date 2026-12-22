@@ -41,7 +41,7 @@ export default {
         h("div.tile", { style: { minHeight: 0 } }, h(`div.ico`, icon(KIND_ICON[d.kind] || "wifi"))),
         h("div.stack", { style: { gap: "3px", minWidth: 0, flex: 1 } },
           h("div.row", h("b.ellipsis", d.name || d.ip), d.online ? h("span.chip.ok", t("online")) : h("span.chip", fmt.ago(d.last_seen))),
-          h("div.small.muted.ellipsis", [d.ip, d.manufacturer || d.vendor, d.model, d.mac].filter(Boolean).join(" · ")),
+          h("div.small.muted", { style: { overflowWrap: "anywhere" } }, [d.ip, d.manufacturer || d.vendor, d.model, d.mac].filter(Boolean).join(" · ")),
           d.services?.length ? h("div.row.wrap", { style: { gap: "4px" } },
             d.services.slice(0, 8).map((s) => h("span.chip.tiny", s.replace(/^_|\._(tcp|udp).*$/g, "")))) : null),
         action(d));
