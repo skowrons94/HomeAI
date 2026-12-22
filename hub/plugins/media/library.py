@@ -17,6 +17,7 @@ import re
 import time
 from pathlib import Path
 
+from ...folders import folder_ok
 from ...i18n import _
 from .files import (DL_SUB_EXT, NET_ERRNOS, VIDEO_EXT, check_file, root_problem, delete_video_with_subs, hid,
                     inside, is_sample, siblings_of, size_of)
@@ -282,7 +283,7 @@ class Library:
     def stats(self) -> dict:
         q = self.store.query
         missing = [n for n, d in (("movies", self.movies_dir), ("series", self.series_dir))
-                   if d and not os.path.isdir(d)]
+                   if d and not folder_ok(d)]
         unset = [n for n, d in (("movies", self.movies_dir), ("series", self.series_dir)) if not d]
         problem = ""
         if missing:
@@ -298,8 +299,8 @@ class Library:
                     + (q("SELECT SUM(size) s FROM media_lib_shows")[0]["s"] or 0),
             "last_scan": self.last_scan, "scanning": self.scanning,
             "movies_dir": self.movies_dir, "series_dir": self.series_dir,
-            "movies_dir_ok": bool(self.movies_dir) and os.path.isdir(self.movies_dir),
-            "series_dir_ok": bool(self.series_dir) and os.path.isdir(self.series_dir),
+            "movies_dir_ok": folder_ok(self.movies_dir),
+            "series_dir_ok": folder_ok(self.series_dir),
         }
 
     def browse(self, kind: str, genre: str = "") -> list[dict]:

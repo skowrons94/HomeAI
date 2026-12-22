@@ -30,6 +30,7 @@ import aiohttp
 from aiohttp import web
 
 from ...core import Plugin
+from ...folders import folder_ok
 from ...i18n import _
 from ...settings import get_path
 from ..storage import DEFAULT_MOUNT
@@ -487,7 +488,7 @@ class GamesPlugin(Plugin):
                                    "steamgriddb": self.meta.steamgriddb, "pending": pending,
                                    "error": self.meta.error or None},
                       "games": items, "problems": self.problems, "root": self.root, "scanned": self.scanned,
-                      "exists": os.path.isdir(os.path.expanduser(self.root)), "systems": self._systems(),
+                      "exists": folder_ok(os.path.expanduser(self.root)), "systems": self._systems(),
                       "deck": {**{k: st.get(k) for k in ("online", "error", "pending", "steam_running", "agent")},
                                "configured": self.deck.configured, "host": self.deck.host,
                                "locations": self.agent_has_locations(st.get("agent")) if st.get("online") else None,
@@ -687,7 +688,7 @@ class GamesPlugin(Plugin):
         chosen = self.meta.file(g["id"], "cover") if self.meta.has_override_image(g["id"], "cover") else None
         if chosen:
             return web.FileResponse(chosen, headers={"Cache-Control": "max-age=3600"})
-        if g.get("_cover") and Path(g["_cover"]).is_file():
+        if g.get("_cover") and await asyncio.to_thread(Path(g["_cover"]).is_file):
             return web.FileResponse(g["_cover"], headers={"Cache-Control": "max-age=3600"})
         f = self.meta.file(g["id"], "cover")
         if not f:

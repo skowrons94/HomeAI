@@ -31,6 +31,7 @@ import aiohttp
 from aiohttp import web
 
 from ...core import Entity, Plugin, current_plugin
+from ...folders import folder_ok
 from ...i18n import _
 from ...settings import get_path
 from . import albumedit
@@ -894,7 +895,7 @@ class MusicPlugin(Plugin):
     async def r_test(self, request):
         try:
             info = await self.nav.ping()
-            return _json({"ok": True, **info, "music_dir": self.music_dir, "music_dir_exists": os.path.isdir(self.music_dir)})
+            return _json({"ok": True, **info, "music_dir": self.music_dir, "music_dir_exists": folder_ok(self.music_dir)})
         except SubsonicError as err:
             return _json({"ok": False, "error": str(err)})
 

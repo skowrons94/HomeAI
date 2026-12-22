@@ -36,6 +36,7 @@ from datetime import date
 from aiohttp import web
 
 from ...core import Plugin
+from ...folders import folder_ok
 from ...i18n import _
 from . import explore
 from .downloads import Downloads
@@ -228,7 +229,7 @@ class MediaPlugin(Plugin):
         lib = self.library
         dirs = [("movies", lib.movies_dir), ("series", lib.series_dir)]
         unset = [n for n, d in dirs if not d]
-        missing = [n for n, d in dirs if d and not os.path.isdir(d)]
+        missing = [n for n, d in dirs if d and not folder_ok(d)]
         if getattr(lib, "problem", None) and not (unset or missing):  # found by the last scan (e.g. NAS share dropped)
             out.append({"id": "library", "level": "warning", "title": _("Media library not available"),
                         "detail": lib.problem,
@@ -579,7 +580,7 @@ class MediaPlugin(Plugin):
     async def r_subs_get(self, request):
         path = request.query.get("path", "")
         subs = self.subtitles
-        if not subs.allowed(path):
+        if not await asyncio.to_thread(subs.allowed, path):
             return _json({"error": _("path is outside the library")}, 400)
         states = [subs.view(p) or {"path": p, "status": "none"} for p in await asyncio.to_thread(subs.videos_in, path)]
         return _json({"language": subs.lang, "states": states})
@@ -587,11 +588,11 @@ class MediaPlugin(Plugin):
     async def r_subs_post(self, request):
         b = await request.json()
         path, subs = b.get("path", ""), self.subtitles
-        if not subs.allowed(path):
+        if not await asyncio.to_thread(subs.allowed, path):
             return _json({"error": _("path is outside the library")}, 400)
         if not subs.enabled:
             return _json({"error": _("subtitles are disabled in settings")}, 400)
-        videos = subs.videos_in(path)
+        videos = await asyncio.to_thread(subs.videos_in, path)
         if len(videos) > 3:  # a whole show would burn the daily download quota at once
             return _json({"error": _("pick a single movie or episode")}, 400)
         for p in videos:
@@ -613,7 +614,7 @@ class MediaPlugin(Plugin):
             raise web.HTTPNotFound(text=str(err).strip("'\""))
         except (OSError, FileNotFoundError) as err:
             raise web.HTTPNotFound(text=str(err))
-        if not self.subtitles.allowed(path):
+        if not await asyncio.to_thread(self.subtitles.allowed, path):
             raise web.HTTPForbidden(text=_("path is outside the library"))
         pr = parse(os.path.basename(path))
         return Video(path, title=meta.get("title") or pr.head or "", year=meta.get("year") or pr.year,

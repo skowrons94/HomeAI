@@ -486,20 +486,28 @@ class WebServer:
         import os
         import shutil
 
-        path = Path(request.query.get("path") or Path.home()).expanduser().resolve()
-        if not path.is_dir():
-            raise KeyError(f"{path} is not a folder")
+        wanted = request.query.get("path")
+
+        def look():
+            path = Path(wanted or Path.home()).expanduser().resolve()
+            if not path.is_dir():
+                raise KeyError(f"{path} is not a folder")
+            try:
+                dirs = sorted((e.name for e in os.scandir(path)
+                               if e.is_dir() and not e.name.startswith(".")), key=str.lower)
+            except PermissionError:
+                dirs = []
+            usage = shutil.disk_usage(path)
+            roots = [str(p) for p in (Path.home(), Path("/mnt"), Path("/media"), Path("/Volumes"),
+                                      self.hub.root / "data") if p.is_dir()]
+            return {"path": str(path), "parent": str(path.parent) if path.parent != path else None,
+                    "dirs": dirs, "roots": roots, "writable": os.access(path, os.W_OK),
+                    "free_gb": round(usage.free / 1e9, 1)}
+
         try:
-            dirs = sorted((e.name for e in os.scandir(path)
-                           if e.is_dir() and not e.name.startswith(".")), key=str.lower)
-        except PermissionError:
-            dirs = []
-        usage = shutil.disk_usage(path)
-        roots = [str(p) for p in (Path.home(), Path("/mnt"), Path("/media"), Path("/Volumes"),
-                                  self.hub.root / "data") if p.is_dir()]
-        return _json({"path": str(path), "parent": str(path.parent) if path.parent != path else None,
-                      "dirs": dirs, "roots": roots, "writable": os.access(path, os.W_OK),
-                      "free_gb": round(usage.free / 1e9, 1)})
+            return _json(await asyncio.to_thread(look))   # a silent NAS must not stop the hub
+        except OSError as err:
+            raise KeyError(f"{wanted}: {err.strerror or err}")
 
     async def attention(self, request):
         return _json(self.hub.attention(include_dismissed=bool(request.query.get("all"))))

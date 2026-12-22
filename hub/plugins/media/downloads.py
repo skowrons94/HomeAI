@@ -418,11 +418,12 @@ class Downloads:
         # videos of the torrent that found no place in the library (the second film of a
         # collection, CD2, an episode whose number can't be told) must survive the cleanup
         planned = {s for s, _d in plan}
-        left = [f for i, f in enumerate(files)
+        left = await asyncio.to_thread(lambda: [
+                f for i, f in enumerate(files)
                 if Path(f["name"]).suffix.lower() in VIDEO_EXT and f["length"] > 20_000_000
                 and not is_sample(f["name"], f["length"]) and _complete(t, i, f)
                 and os.path.join(base, f["name"]) not in planned
-                and os.path.exists(os.path.join(base, f["name"]))]
+                and os.path.exists(os.path.join(base, f["name"]))])
         row["data"]["left"] = len(left)
         if move:
             top = os.path.join(base, files[0].get("name", "").split("/")[0])
@@ -436,9 +437,10 @@ class Downloads:
     async def _plan(self, row: dict, t: dict, videos: list) -> list[tuple[str, str]]:
         """[(source, destination)] for the videos and their subtitles."""
         base = t["downloadDir"]
-        subs = [f for i, f in enumerate(t.get("files") or [])
+        subs = await asyncio.to_thread(lambda: [
+                f for i, f in enumerate(t.get("files") or [])
                 if Path(f["name"]).suffix.lower() in SUB_EXT and _complete(t, i, f)
-                and os.path.exists(os.path.join(base, f["name"]))]
+                and os.path.exists(os.path.join(base, f["name"]))])
         plan: list[tuple[str, str]] = []
         if row["type"] == "movie":
             _i, f = max(videos, key=lambda v: v[1]["length"])
@@ -606,10 +608,10 @@ class Downloads:
             raise KeyError(_("download not found"))
         out = {"hash": h, "title": row["title"], "state": row["state"], "files": None, "library": None}
         top, in_tr = await self._data_path(row)
-        if top and (os.path.exists(top) or in_tr):
-            out["files"] = {"path": top, "size": await asyncio.to_thread(tree_size, top),
-                            "exists": os.path.exists(top)}
-        lib = self._library_targets(row)
+        there = bool(top) and await asyncio.to_thread(os.path.exists, top)
+        if top and (there or in_tr):
+            out["files"] = {"path": top, "size": await asyncio.to_thread(tree_size, top), "exists": there}
+        lib = await asyncio.to_thread(self._library_targets, row)
         if lib:
             roots = [self.movies_dir, self.series_dir]
             out["library"] = {"paths": lib, "count": len(lib), "allowed": all(inside(p, roots) for p in lib),
